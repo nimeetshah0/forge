@@ -1,0 +1,46 @@
+# Example Forge configuration for a multi-repo Elixir/Phoenix + Next.js workspace.
+# Copy to your workspace root as `forge.toml` and update paths/CLI commands.
+
+[factory]
+max_parallel_slots = 2
+max_cost_per_pr_usd = 10.0
+max_turns = 40
+max_repair_passes = 2
+stacked_mode = "stack"       # "stack" (branch off parent PR) or "wait_merge"
+stall_timeout_sec = 300
+job_timeout_sec = 1800
+context_limit_tokens = 160000
+max_rate_limit_sleep_sec = 900
+# Optional scoped MCP config (defaults to empty so personal MCPs never leak into runs)
+# mcp_config = "/path/to/scoped-mcp.json"
+allowed_tools = ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
+
+[tracker]
+# Wrap any internal ticketing CLI. Tokens are shell-quoted automatically:
+#   {ticket_id}, {body_file}, {status}, {repo_path}
+fetch_cmd   = "my-tickets view {ticket_id} --json"
+comment_cmd = "my-tickets comment {ticket_id} --file {body_file}"
+status_cmd  = "my-tickets set-status {ticket_id} {status}"
+# Optional deterministic context hydration before planning (linked docs/logs/specs)
+hydrate_cmd = ""
+
+[repos.backend]
+path = "../my-backend"
+base_branch = "main"
+# {slot} is 1..max_parallel_slots so parallel worktrees never collide
+setup_cmd    = "cp -cRp {main_repo}/_build {worktree}/_build && ln -s {main_repo}/deps {worktree}/deps && MIX_ENV=test PGDATABASE=app_test_{slot} mix ecto.create --quiet && MIX_ENV=test PGDATABASE=app_test_{slot} mix ecto.migrate --quiet"
+autofix_cmd  = "mix format --check-formatted || mix format"
+lint_cmd     = "mix credo --strict"
+test_cmd     = "MIX_ENV=test PGDATABASE=app_test_{slot} mix test"
+teardown_cmd = "dropdb --if-exists app_test_{slot}"
+strip_env    = ["PROD_*", "*_PROD_*", "AWS_SECRET_*", "DATABASE_URL_PROD*"]
+
+[repos.frontend]
+path = "../my-frontend"
+base_branch = "main"
+setup_cmd    = "ln -s {main_repo}/node_modules {worktree}/node_modules"
+autofix_cmd  = "npx eslint --fix . || true"
+lint_cmd     = "npx tsc --noEmit"
+test_cmd     = "npx vitest run"
+teardown_cmd = ""
+strip_env    = ["PROD_*", "*_PROD_*", "AWS_SECRET_*"]

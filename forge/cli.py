@@ -1,0 +1,309 @@
+"""Forge CLI entry point."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import __version__
+from .config import (
+    discover_claude_bin,
+    discover_gh_bin,
+    discover_verigate_bin,
+    load_config,
+)
+from .engine import ForgeEngine
+from .sandbox import SandboxManager
+from .store import ForgeStore
+
+
+_INIT_TEMPLATE = """[factory]
+max_parallel_slots = 2
+max_cost_per_pr_usd = 10.0
+max_turns = 40
+max_repair_passes = 2
+stacked_mode = "stack"
+stall_timeout_sec = 300
+job_timeout_sec = 1800
+# Optional scoped MCP config (defaults to empty so global MCPs never leak in)
+# mcp_config = "/path/to/scoped-mcp.json"
+
+[tracker]
+# Wrap any internal ticketing CLI — tokens: {ticket_id}, {body_file}, {status}
+fetch_cmd = ""
+comment_cmd = ""
+status_cmd = ""
+hydrate_cmd = ""
+
+[repos.app]
+path = "."
+base_branch = "main"
+# {slot} is 1..N so parallel worktrees never collide on test DBs or build caches
+setup_cmd = ""
+autofix_cmd = ""
+lint_cmd = ""
+test_cmd = ""
+teardown_cmd = ""
+strip_env = ["PROD_*", "*_PROD_*", "AWS_SECRET_*", "DATABASE_URL_PROD*"]
+"""
+
+
+def _make_engine(args: argparse.Namespace) -> ForgeEngine:
+    cfg = load_config(Path(args.config) if args.config else None)
+    if args.state_dir:
+        cfg.factory.state_dir = args.state_dir
+    store = ForgeStore(cfg.resolved_state_dir)
+    return ForgeEngine(cfg, store)
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    dest = Path(args.output or "forge.toml").resolve()
+    if dest.exists() and not args.force:
+        print(f"forge init: {dest} already exists (pass --force to overwrite)", file=sys.stderr)
+        return 1
+    dest.write_text(_INIT_TEMPLATE, encoding="utf-8")
+    if args.json:
+        print(json.dumps({"ok": True, "path": str(dest)}))
+    else:
+        print(f"Created {dest}")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config) if args.config else None)
+    if args.state_dir:
+        cfg.factory.state_dir = args.state_dir
+    payload: Dict[str, Any] = {
+        "ok": True,
+        "version": __version__,
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "configPath": str(cfg.config_path) if cfg.config_path else None,
+        "stateDir": str(cfg.resolved_state_dir),
+        "git": shutil.which("git"),
+        "gh": discover_gh_bin(cfg.factory),
+        "claude": discover_claude_bin(cfg.factory),
+        "verigate": discover_verigate_bin(cfg.factory),
+        "repos": sorted(cfg.repos.keys()),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Forge {__version__}")
+        print(f"Python:   {payload['python']}")
+        print(f"Config:   {payload['configPath'] or '(none found)'}")
+        print(f"State:    {payload['stateDir']}")
+        print(f"Git:      {payload['git'] or 'NOT FOUND'}")
+        print(f"gh:       {payload['gh'] or 'not found'}")
+        print(f"claude:   {payload['claude'] or 'not found'}")
+        print(f"verigate: {payload['verigate'] or 'not found'}")
+        print(f"Repos:    {', '.join(payload['repos']) or '(none)'}")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    res = eng.run_ticket(
+        args.ticket_id,
+        spec_file=Path(args.spec).resolve() if args.spec else None,
+        plan_file=Path(args.plan_file).resolve() if args.plan_file else None,
+        dry_run=args.dry_run,
+        auto_approve=args.auto_approve,
+        answers=args.answers or "",
+        skip_seal=args.skip_seal,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("planMarkdown"):
+        print(res["planMarkdown"])
+        if res.get("status") == "PAUSED_APPROVAL":
+            print(f"\n[forge] Paused for human sign-off. Run: forge approve {args.ticket_id} --answers \"...\"")
+    elif res.get("summaryMarkdown"):
+        print(res["summaryMarkdown"])
+    elif res.get("error"):
+        print(f"forge run: error: {res['error']}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_approve(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    res = eng.approve_ticket(
+        args.ticket_id,
+        answers=args.answers or "",
+        answers_file=Path(args.answers_file).resolve() if args.answers_file else None,
+        skip_seal=args.skip_seal,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("summaryMarkdown"):
+        print(res["summaryMarkdown"])
+    elif res.get("error"):
+        print(f"forge approve: error: {res['error']}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_resume(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    res = eng.resume_ticket(args.ticket_id)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("summaryMarkdown"):
+        print(res["summaryMarkdown"])
+    elif res.get("error"):
+        print(f"forge resume: error: {res['error']}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    res = eng.sync_ticket(args.ticket_id)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        acts = res.get("actions") or []
+        if not acts:
+            print(f"[forge] {args.ticket_id}: nothing to sync.")
+        for a in acts:
+            print(f"- {a['pr_id']}: {a['action']} {a.get('detail', '')}".strip())
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    if args.ticket_id:
+        run_row = eng.store.get_run(args.ticket_id)
+        if not run_row:
+            print(f"forge status: unknown ticket {args.ticket_id}", file=sys.stderr)
+            return 1
+        prs = eng.store.list_prs(args.ticket_id)
+        payload = {"ok": True, "run": run_row, "prs": prs, "slots": eng.store.list_slots()}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"{run_row['ticket_id']}: {run_row['status']} (${float(run_row['total_cost_usd'] or 0.0):.2f})")
+            for p in prs:
+                print(
+                    f"  - {p['pr_id']} [{p['repo_name']}] {p['status']} stage={p['stage']} "
+                    f"base={p.get('base_branch') or '-'} verdict={p.get('last_verdict') or '-'}"
+                )
+        return 0
+
+    runs = eng.store.list_runs()
+    slots = eng.store.list_slots()
+    if args.json:
+        print(json.dumps({"ok": True, "runs": runs, "slots": slots}, indent=2))
+    elif not runs:
+        print("No forge runs recorded yet.")
+    else:
+        for r in runs:
+            print(f"{r['ticket_id']}: {r['status']} (${float(r['total_cost_usd'] or 0.0):.2f}) updated={r['updated_at']}")
+    return 0
+
+
+def _cmd_logs(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    events = eng.store.list_events(args.ticket_id, limit=args.limit)
+    if args.json:
+        print(json.dumps({"ok": True, "ticketId": args.ticket_id, "events": events}, indent=2))
+    else:
+        for ev in events:
+            pr_part = f" [{ev['pr_id']}]" if ev.get("pr_id") else ""
+            cost_part = f" (${ev['cost_usd']:.2f})" if ev.get("cost_usd") else ""
+            print(f"{ev['created_at']} {ev['kind'].upper():5s} {ev['stage']}{pr_part}{cost_part}: {ev['message']}")
+    return 0
+
+
+def _cmd_clean(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    res = eng.sandboxes.clean_orphans(force=args.force)
+    if args.json:
+        print(json.dumps({"ok": True, **res}, indent=2))
+    else:
+        print(f"Cleaned {len(res['cleaned'])} orphan slot(s); kept {len(res['keptActiveSlots'])} active.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="forge", description="Local zero-infra multi-PR software factory.")
+    p.add_argument("--config", default=None, help="Path to forge.toml / forge.json")
+    p.add_argument("--state-dir", default=None, help="Override state directory (default: ~/.local/share/forge)")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    c_init = sub.add_parser("init", help="Create a starter forge.toml in the current directory.")
+    c_init.add_argument("--output", default=None)
+    c_init.add_argument("--force", action="store_true")
+    c_init.add_argument("--json", action="store_true")
+
+    c_doc = sub.add_parser("doctor", help="Check Python, git, gh, claude, verigate, and config.")
+    c_doc.add_argument("--json", action="store_true")
+
+    c_run = sub.add_parser("run", help="Intake ticket, draft multi-PR DAG + edge-case questions, pause for approval.")
+    c_run.add_argument("ticket_id")
+    c_run.add_argument("--spec", default=None, help="Optional existing design/spec markdown file.")
+    c_run.add_argument("--plan-file", default=None, help="Optional pre-written plan.json (skips planner LLM).")
+    c_run.add_argument("--dry-run", action="store_true")
+    c_run.add_argument("--auto-approve", action="store_true")
+    c_run.add_argument("--answers", default=None)
+    c_run.add_argument("--skip-seal", action="store_true")
+    c_run.add_argument("--json", action="store_true")
+
+    c_app = sub.add_parser("approve", help="Approve plan/answers, seal holdouts, and execute PR DAG.")
+    c_app.add_argument("ticket_id")
+    c_app.add_argument("--answers", default=None)
+    c_app.add_argument("--answers-file", default=None)
+    c_app.add_argument("--skip-seal", action="store_true")
+    c_app.add_argument("--json", action="store_true")
+
+    c_res = sub.add_parser("resume", help="Resume a blocked or interrupted ticket run.")
+    c_res.add_argument("ticket_id")
+    c_res.add_argument("--json", action="store_true")
+
+    c_sync = sub.add_parser("sync", help="Detect merged parent PRs, rebase stacked children, and rebase Verigate seals.")
+    c_sync.add_argument("ticket_id")
+    c_sync.add_argument("--json", action="store_true")
+
+    c_st = sub.add_parser("status", help="Show status of all runs or a single ticket.")
+    c_st.add_argument("ticket_id", nargs="?", default=None)
+    c_st.add_argument("--json", action="store_true")
+
+    c_log = sub.add_parser("logs", help="Show event log for a ticket run.")
+    c_log.add_argument("ticket_id")
+    c_log.add_argument("--limit", type=int, default=200)
+    c_log.add_argument("--json", action="store_true")
+
+    c_cln = sub.add_parser("clean", help="Clean orphan worktrees, test DBs, and stale slot locks.")
+    c_cln.add_argument("--force", action="store_true")
+    c_cln.add_argument("--json", action="store_true")
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "init":
+        return _cmd_init(args)
+    if args.command == "doctor":
+        return _cmd_doctor(args)
+    if args.command == "run":
+        return _cmd_run(args)
+    if args.command == "approve":
+        return _cmd_approve(args)
+    if args.command == "resume":
+        return _cmd_resume(args)
+    if args.command == "sync":
+        return _cmd_sync(args)
+    if args.command == "status":
+        return _cmd_status(args)
+    if args.command == "logs":
+        return _cmd_logs(args)
+    if args.command == "clean":
+        return _cmd_clean(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

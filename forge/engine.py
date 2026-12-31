@@ -1,0 +1,764 @@
+"""Deterministic Blueprint state-machine engine for 1-ticket -> multi-PR Forge runs."""
+
+from __future__ import annotations
+
+import json
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .config import (
+    ForgeConfig,
+    RepoConfig,
+    build_sanitized_env,
+    discover_claude_bin,
+    discover_gh_bin,
+    discover_verigate_bin,
+)
+from .git_ops import (
+    commit_all,
+    create_or_update_draft_pr,
+    diff_summary,
+    get_pr_state,
+    is_ancestor,
+    push_branch,
+    rebase_branch_onto,
+    retarget_pr_base,
+)
+from .planner import (
+    PlanPR,
+    TicketPlan,
+    build_implement_prompt,
+    build_plan_prompt,
+    build_repair_prompt,
+    ready_prs,
+    resolve_base_branch,
+    same_repo_parent,
+    validate_plan,
+)
+from .runner import extract_json_block, run_claude_headless
+from .sandbox import SandboxError, SandboxHandle, SandboxManager, run_repo_hook
+from .store import ForgeStore, safe_slug
+from .tracker import TrackerAdapter
+from .verifier import rebase_repo_seal, run_verigate_pass, seal_repo_holdouts
+
+
+def _format_plan_markdown(plan: TicketPlan) -> str:
+    lines: List[str] = [
+        f"## Forge Plan — `{plan.ticket_id}`: {plan.title}",
+        "",
+        plan.summary or "",
+        "",
+        "### PR DAG",
+    ]
+    by_id = {p.id: p for p in plan.prs}
+    for pr in plan.prs:
+        parent = same_repo_parent(pr, plan)
+        base_note = f"stacked on `{parent.id}`" if parent is not None else "base: default branch"
+        deps = f" (depends_on: {', '.join(pr.depends_on)})" if pr.depends_on else ""
+        lines.append(f"- **`{pr.id}`** [`{pr.repo}`] {pr.title} — {base_note}{deps}")
+    if plan.questions:
+        lines.extend(["", "### Open Edge-Case Questions (Please Confirm)"])
+        for idx, q in enumerate(plan.questions, start=1):
+            lines.append(f"{idx}. {q}")
+    return "\n".join(lines).strip()
+
+
+def _format_pr_body(
+    plan: TicketPlan,
+    pr: PlanPR,
+    base_branch: str,
+    *,
+    status: str,
+    verdict: str,
+    code_blockers: Sequence[str],
+    majors: Sequence[Dict[str, Any]],
+    verigate_md: str,
+    cost_usd: float,
+    elapsed_sec: float,
+    repair_passes: int,
+) -> str:
+    lines: List[str] = [
+        f"## {plan.ticket_id} / {pr.id}: {pr.title}",
+        "",
+        f"- **Status:** `{status}` | **Verigate:** `{verdict}` | **Base:** `{base_branch}`",
+        f"- **Repair passes:** {repair_passes} | **Cost:** `${cost_usd:.2f}` | **Elapsed:** `{elapsed_sec:.1f}s`",
+        "",
+        pr.summary or "",
+    ]
+    if pr.acceptance_criteria:
+        lines.extend(["", "### Acceptance Criteria"])
+        for c in pr.acceptance_criteria:
+            lines.append(f"- {c}")
+    if code_blockers:
+        lines.extend(["", "### Remaining Code Blockers (Needs Human)"])
+        for b in code_blockers:
+            lines.append(f"- {b}")
+    if majors:
+        lines.extend(["", "### Verified Majors (Surface for Reviewer)"])
+        for m in majors:
+            lines.append(f"- `{m.get('path', '?')}:{m.get('line', '?')}` — {m.get('summary', '')}")
+    if verigate_md:
+        lines.extend(["", "<details><summary>Verigate Report</summary>", "", verigate_md, "", "</details>"])
+    lines.extend(["", "_Opened automatically by `forge` as a Draft PR. Human review required before merge._"])
+    return "\n".join(lines).strip() + "\n"
+
+
+def _branch_name_for(ticket_id: str, pr_id: str) -> str:
+    return f"forge/{safe_slug(ticket_id).lower()}-{safe_slug(pr_id).lower()}"
+
+
+class ForgeEngine:
+    def __init__(self, cfg: ForgeConfig, store: ForgeStore) -> None:
+        self.cfg = cfg
+        self.store = store
+        self.tracker = TrackerAdapter(cfg.tracker)
+        self.sandboxes = SandboxManager(store, cfg)
+
+    def _log(
+        self,
+        ticket_id: str,
+        stage: str,
+        kind: str,
+        message: str,
+        *,
+        pr_id: Optional[str] = None,
+        cost_usd: float = 0.0,
+    ) -> None:
+        self.store.add_event(ticket_id, stage, kind, message, pr_id=pr_id, cost_usd=cost_usd)
+
+    def _load_plan(self, ticket_id: str) -> Optional[TicketPlan]:
+        run_row = self.store.get_run(ticket_id)
+        if not run_row or not run_row.get("plan_json"):
+            return None
+        try:
+            raw = json.loads(run_row["plan_json"])
+            return TicketPlan.from_dict(raw, fallback_ticket_id=ticket_id)
+        except json.JSONDecodeError:
+            return None
+
+    def _save_plan(self, ticket_id: str, plan: TicketPlan) -> Path:
+        rdir = self.store.run_dir(ticket_id)
+        plan_path = rdir / "plan.json"
+        plan_path.write_text(json.dumps(plan.to_dict(), indent=2) + "\n", encoding="utf-8")
+        design_md = plan.design_markdown.strip() or _format_plan_markdown(plan)
+        (rdir / "design.md").write_text(design_md + "\n", encoding="utf-8")
+        self.store.upsert_run(ticket_id, plan_json=json.dumps(plan.to_dict()))
+        for pr in plan.prs:
+            existing = self.store.get_pr(ticket_id, pr.id)
+            if existing is None:
+                self.store.upsert_pr(
+                    ticket_id,
+                    pr.id,
+                    repo_name=pr.repo,
+                    title=pr.title,
+                    depends_on=pr.depends_on,
+                    scope_tag=pr.scope_tag or pr.id,
+                    target_files=pr.target_files,
+                    summary=pr.summary,
+                    branch_name=_branch_name_for(ticket_id, pr.id),
+                    status="PENDING",
+                    stage="planned",
+                )
+        return plan_path
+
+    # ------------------------------------------------------------------
+    # Phase 1: Intake & Plan (pauses at PAUSED_APPROVAL)
+    # ------------------------------------------------------------------
+
+    def run_ticket(
+        self,
+        ticket_id: str,
+        *,
+        spec_file: Optional[Path] = None,
+        plan_file: Optional[Path] = None,
+        dry_run: bool = False,
+        auto_approve: bool = False,
+        answers: str = "",
+        skip_seal: bool = False,
+    ) -> Dict[str, Any]:
+        if not self.cfg.repos:
+            raise ValueError("No [repos.<name>] configured in forge.toml.")
+
+        self.store.upsert_run(
+            ticket_id,
+            status="PLANNING",
+            config_path=str(self.cfg.config_path or ""),
+            spec_path=str(spec_file.resolve()) if spec_file else None,
+            error="",
+        )
+        self._log(ticket_id, "intake", "info", f"Starting forge intake for {ticket_id}")
+
+        ticket = self.tracker.fetch(ticket_id)
+        rdir = self.store.run_dir(ticket_id)
+        (rdir / "ticket.json").write_text(json.dumps(ticket, indent=2) + "\n", encoding="utf-8")
+
+        hydrated = self.tracker.hydrate(ticket_id, work_dir=next(iter(self.cfg.repos.values())).path)
+        spec_text = ""
+        if spec_file is not None:
+            spec_text = spec_file.read_text(encoding="utf-8")
+
+        if plan_file is not None:
+            plan_data = json.loads(plan_file.read_text(encoding="utf-8"))
+            plan = TicketPlan.from_dict(plan_data, fallback_ticket_id=ticket_id)
+            plan_cost = 0.0
+        else:
+            claude_bin = discover_claude_bin(self.cfg.factory)
+            first_repo = next(iter(self.cfg.repos.values()))
+            env = build_sanitized_env(first_repo)
+            prompt = build_plan_prompt(ticket, self.cfg.repos, hydrated_context=hydrated, spec_text=spec_text)
+            hr = run_claude_headless(
+                prompt,
+                first_repo.path,
+                claude_bin=claude_bin,
+                model=self.cfg.factory.model,
+                allowed_tools=["Read", "Grep", "Glob"],
+                mcp_config=first_repo.mcp_config,
+                max_turns=min(self.cfg.factory.max_turns, 20),
+                max_cost_usd=self.cfg.factory.max_cost_per_pr_usd,
+                stall_timeout_sec=self.cfg.factory.stall_timeout_sec,
+                job_timeout_sec=min(self.cfg.factory.job_timeout_sec, 600),
+                context_limit_tokens=self.cfg.factory.context_limit_tokens,
+                env=env,
+                transcript_path=rdir / "plan.jsonl",
+                max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+            )
+            plan_cost = hr.cost_usd
+            self.store.add_cost(ticket_id, None, plan_cost)
+            if not hr.ok:
+                err_msg = f"Planner failed ({hr.failure_kind}): {hr.failure_message}"
+                self.store.upsert_run(ticket_id, status="FAILED", error=err_msg)
+                self._log(ticket_id, "plan", "error", err_msg, cost_usd=plan_cost)
+                return {"ok": False, "ticketId": ticket_id, "status": "FAILED", "error": err_msg}
+            parsed = extract_json_block(hr.text, expect="dict")
+            if not isinstance(parsed, dict):
+                err_msg = "Planner did not return valid JSON plan object."
+                self.store.upsert_run(ticket_id, status="FAILED", error=err_msg)
+                self._log(ticket_id, "plan", "error", err_msg, cost_usd=plan_cost)
+                return {"ok": False, "ticketId": ticket_id, "status": "FAILED", "error": err_msg}
+            plan = TicketPlan.from_dict(parsed, fallback_ticket_id=ticket_id)
+
+        errors = validate_plan(plan, self.cfg.repos)
+        if errors:
+            err_msg = "Invalid PR DAG: " + "; ".join(errors)
+            self.store.upsert_run(ticket_id, status="FAILED", error=err_msg)
+            self._log(ticket_id, "plan", "error", err_msg)
+            return {"ok": False, "ticketId": ticket_id, "status": "FAILED", "error": err_msg, "errors": errors}
+
+        plan_path = self._save_plan(ticket_id, plan)
+        plan_md = _format_plan_markdown(plan)
+        if not dry_run:
+            self.tracker.comment(ticket_id, plan_md)
+            self.tracker.set_status(ticket_id, "forge-awaiting-approval")
+
+        self.store.upsert_run(ticket_id, status="PAUSED_APPROVAL", error="")
+        self._log(ticket_id, "plan", "info", f"Drafted {len(plan.prs)}-PR plan; paused for human approval")
+
+        if dry_run or not auto_approve:
+            return {
+                "ok": True,
+                "ticketId": ticket_id,
+                "status": "PAUSED_APPROVAL",
+                "planPath": str(plan_path),
+                "planMarkdown": plan_md,
+                "prCount": len(plan.prs),
+                "questions": plan.questions,
+                "costUsd": round(plan_cost, 4),
+            }
+        return self.approve_ticket(ticket_id, answers=answers, skip_seal=skip_seal)
+
+    # ------------------------------------------------------------------
+    # Phase 2: Approve -> Seal Holdouts -> Parallel Multi-PR Execution
+    # ------------------------------------------------------------------
+
+    def approve_ticket(
+        self,
+        ticket_id: str,
+        *,
+        answers: str = "",
+        answers_file: Optional[Path] = None,
+        skip_seal: bool = False,
+    ) -> Dict[str, Any]:
+        run_row = self.store.get_run(ticket_id)
+        if run_row is None:
+            return {"ok": False, "ticketId": ticket_id, "error": f"Unknown ticket run: {ticket_id}"}
+        rdir = self.store.run_dir(ticket_id)
+        plan_path = rdir / "plan.json"
+        if plan_path.is_file():
+            # Allow user to have edited plan.json on disk while paused
+            plan = TicketPlan.from_dict(json.loads(plan_path.read_text(encoding="utf-8")), fallback_ticket_id=ticket_id)
+            errs = validate_plan(plan, self.cfg.repos)
+            if errs:
+                return {"ok": False, "ticketId": ticket_id, "status": "FAILED", "error": "; ".join(errs)}
+            self._save_plan(ticket_id, plan)
+        else:
+            plan = self._load_plan(ticket_id)
+            if plan is None:
+                return {"ok": False, "ticketId": ticket_id, "error": "No saved plan found."}
+
+        eff_answers = answers.strip()
+        if answers_file is not None and answers_file.is_file():
+            file_txt = answers_file.read_text(encoding="utf-8").strip()
+            eff_answers = (eff_answers + "\n\n" + file_txt).strip() if eff_answers else file_txt
+        if eff_answers:
+            (rdir / "answers.md").write_text(eff_answers + "\n", encoding="utf-8")
+        self.store.upsert_run(ticket_id, status="RUNNING", answers_text=eff_answers, error="")
+        self.tracker.set_status(ticket_id, "forge-running")
+
+        # Seal holdouts once per repo in the plan (unless skipped)
+        seal_status: Dict[str, bool] = {}
+        verigate_bin = discover_verigate_bin(self.cfg.factory)
+        claude_bin = discover_claude_bin(self.cfg.factory)
+        if not skip_seal and verigate_bin and claude_bin:
+            spec_for_seal = rdir / "design_with_answers.md"
+            design_body = plan.design_markdown.strip() or _format_plan_markdown(plan)
+            if eff_answers:
+                design_body += "\n\n## Confirmed Human Decisions\n" + eff_answers
+            spec_for_seal.write_text(design_body + "\n", encoding="utf-8")
+
+            prs_by_repo: Dict[str, List[PlanPR]] = {}
+            for p in plan.prs:
+                prs_by_repo.setdefault(p.repo, []).append(p)
+            for rname, r_prs in prs_by_repo.items():
+                rcfg = self.cfg.repos[rname]
+                s_res = seal_repo_holdouts(
+                    repo_cfg=rcfg,
+                    prs_for_repo=r_prs,
+                    spec_file=spec_for_seal,
+                    verigate_bin=verigate_bin,
+                    claude_bin=claude_bin,
+                    cfg=self.cfg,
+                    env=build_sanitized_env(rcfg),
+                    run_dir=rdir,
+                )
+                self.store.add_cost(ticket_id, None, float(s_res.get("cost_usd") or 0.0))
+                seal_status[rname] = bool(s_res.get("sealed"))
+                self._log(
+                    ticket_id,
+                    "seal",
+                    "info" if s_res.get("ok") else "warn",
+                    f"Holdout seal for `{rname}`: sealed={seal_status[rname]} {s_res.get('error', '')}".strip(),
+                    cost_usd=float(s_res.get("cost_usd") or 0.0),
+                )
+            (rdir / "seals.json").write_text(json.dumps(seal_status, indent=2) + "\n", encoding="utf-8")
+        else:
+            self._log(ticket_id, "seal", "info", "Skipped holdout sealing (skip_seal or missing binary)")
+
+        return self._execute_dag(ticket_id, plan, eff_answers, seal_status)
+
+    def resume_ticket(self, ticket_id: str) -> Dict[str, Any]:
+        run_row = self.store.get_run(ticket_id)
+        if run_row is None:
+            return {"ok": False, "ticketId": ticket_id, "error": f"Unknown ticket run: {ticket_id}"}
+        if run_row.get("status") == "PAUSED_APPROVAL":
+            return {
+                "ok": False,
+                "ticketId": ticket_id,
+                "status": "PAUSED_APPROVAL",
+                "error": f"Run is awaiting approval. Use `forge approve {ticket_id}` first.",
+            }
+        plan = self._load_plan(ticket_id)
+        if plan is None:
+            return {"ok": False, "ticketId": ticket_id, "error": "No saved plan found."}
+        rdir = self.store.run_dir(ticket_id)
+        seal_status: Dict[str, bool] = {}
+        seals_p = rdir / "seals.json"
+        if seals_p.is_file():
+            try:
+                seal_status = json.loads(seals_p.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                seal_status = {}
+        for pr_row in self.store.list_prs(ticket_id):
+            if pr_row["status"] in ("BLOCKED", "FAILED", "RUNNING"):
+                self.store.upsert_pr(ticket_id, pr_row["pr_id"], status="PENDING", stage="queued", error="")
+        self.store.upsert_run(ticket_id, status="RUNNING", error="")
+        return self._execute_dag(ticket_id, plan, str(run_row.get("answers_text") or ""), seal_status)
+
+    def _execute_dag(
+        self,
+        ticket_id: str,
+        plan: TicketPlan,
+        answers_text: str,
+        seal_status: Dict[str, bool],
+    ) -> Dict[str, Any]:
+        max_workers = max(1, self.cfg.factory.max_parallel_slots)
+        in_flight: Dict[Future[Dict[str, Any]], str] = {}
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while True:
+                pr_rows = {r["pr_id"]: r for r in self.store.list_prs(ticket_id)}
+                statuses = {pid: str(r["status"]) for pid, r in pr_rows.items()}
+                branch_map = {pid: str(r["branch_name"]) for pid, r in pr_rows.items() if r.get("branch_name")}
+
+                launchable = ready_prs(plan, statuses, stacked_mode=self.cfg.factory.stacked_mode)
+                for pr in launchable:
+                    if pr.id in in_flight.values():
+                        continue
+                    if len(in_flight) >= max_workers:
+                        break
+                    base_branch = resolve_base_branch(pr, plan, self.cfg.repos, branch_map)
+                    self.store.upsert_pr(ticket_id, pr.id, status="RUNNING", stage="sandbox_up", base_branch=base_branch)
+                    fut = pool.submit(
+                        self._execute_single_pr,
+                        ticket_id,
+                        plan,
+                        pr,
+                        base_branch,
+                        answers_text,
+                        bool(seal_status.get(pr.repo, False)),
+                    )
+                    in_flight[fut] = pr.id
+
+                if not in_flight:
+                    break
+                done, _pending = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    pid = in_flight.pop(fut)
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        self.store.upsert_pr(ticket_id, pid, status="FAILED", stage="error", error=str(exc))
+                        self._log(ticket_id, "error", "error", f"{pid} crashed: {exc}", pr_id=pid)
+
+        final_rows = self.store.list_prs(ticket_id)
+        all_ok = all(r["status"] in ("DRAFT_OPEN", "MERGED") for r in final_rows)
+        any_blocked = any(r["status"] in ("BLOCKED", "FAILED") for r in final_rows)
+        run_status = "COMPLETED" if all_ok else ("BLOCKED" if any_blocked else "PAUSED_APPROVAL")
+        run_row = self.store.upsert_run(ticket_id, status=run_status, error="")
+        total_cost = float(run_row.get("total_cost_usd") or 0.0)
+
+        summary_lines = [
+            f"[forge] {ticket_id} {run_status.lower()} — {len(final_rows)} PR(s) (${total_cost:.2f} total):",
+        ]
+        for r in final_rows:
+            pr_ref = f"PR #{r['pr_number']}" if r.get("pr_number") else (r.get("branch_name") or r["pr_id"])
+            majors_cnt = len(json.loads(r.get("majors_json") or "[]"))
+            summary_lines.append(
+                f"- `{r['pr_id']}` [{r['repo_name']}]: {pr_ref} (base: `{r.get('base_branch') or '?'}`) "
+                f"| `{r['status']}` | `{r.get('last_verdict') or '-'}` | {majors_cnt} Major(s) | ${float(r.get('cost_usd') or 0.0):.2f}"
+            )
+        summary_md = "\n".join(summary_lines)
+        self.tracker.comment(ticket_id, summary_md)
+        self.tracker.set_status(ticket_id, "forge-done" if all_ok else "forge-needs-human")
+        return {
+            "ok": all_ok,
+            "ticketId": ticket_id,
+            "status": run_status,
+            "totalCostUsd": round(total_cost, 4),
+            "prs": final_rows,
+            "summaryMarkdown": summary_md,
+        }
+
+    def _execute_single_pr(
+        self,
+        ticket_id: str,
+        plan: TicketPlan,
+        pr: PlanPR,
+        base_branch: str,
+        answers_text: str,
+        has_seal: bool,
+    ) -> Dict[str, Any]:
+        t0 = time.monotonic()
+        repo_cfg = self.cfg.repos[pr.repo]
+        branch_name = _branch_name_for(ticket_id, pr.id)
+        pr_dir = self.store.run_dir(ticket_id) / pr.id
+        pr_dir.mkdir(parents=True, exist_ok=True)
+        claude_bin = discover_claude_bin(self.cfg.factory)
+        verigate_bin = discover_verigate_bin(self.cfg.factory)
+        gh_bin = discover_gh_bin(self.cfg.factory)
+        pr_cost = 0.0
+
+        handle: Optional[SandboxHandle] = None
+        try:
+            handle = self.sandboxes.open_sandbox(ticket_id, pr.id, repo_cfg, branch_name, base_branch)
+            self._log(ticket_id, "sandbox_up", "info", f"Opened slot-{handle.slot_id} ({branch_name} off {base_branch})", pr_id=pr.id)
+
+            parent_diff = ""
+            if same_repo_parent(pr, plan) is not None:
+                parent_base = repo_cfg.base_branch
+                parent_diff = diff_summary(repo_cfg.path, parent_base, base_branch)
+
+            # 1. Implement node (agentic, bounded)
+            self.store.upsert_pr(ticket_id, pr.id, stage="implement")
+            impl_hr = run_claude_headless(
+                build_implement_prompt(plan, pr, answers_text, base_branch, parent_diff=parent_diff),
+                handle.worktree_path,
+                claude_bin=claude_bin,
+                model=self.cfg.factory.model,
+                allowed_tools=self.cfg.factory.allowed_tools,
+                mcp_config=repo_cfg.mcp_config,
+                max_turns=self.cfg.factory.max_turns,
+                max_cost_usd=self.cfg.factory.max_cost_per_pr_usd,
+                stall_timeout_sec=self.cfg.factory.stall_timeout_sec,
+                job_timeout_sec=self.cfg.factory.job_timeout_sec,
+                context_limit_tokens=self.cfg.factory.context_limit_tokens,
+                env=handle.env,
+                transcript_path=pr_dir / "implement.jsonl",
+                max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+            )
+            pr_cost += impl_hr.cost_usd
+            self.store.add_cost(ticket_id, pr.id, impl_hr.cost_usd)
+            if not impl_hr.ok:
+                err_msg = f"Implement failed ({impl_hr.failure_kind}): {impl_hr.failure_message}"
+                self.store.upsert_pr(ticket_id, pr.id, status="BLOCKED", stage="implement", error=err_msg, last_verdict="IMPLEMENT_FAILED")
+                self._log(ticket_id, "implement", "error", err_msg, pr_id=pr.id, cost_usd=impl_hr.cost_usd)
+                return {"ok": False, "pr_id": pr.id, "status": "BLOCKED", "error": err_msg}
+
+            # 2. Deterministic autofix -> lint -> test -> Verigate -> bounded repair loop
+            max_repairs = max(0, self.cfg.factory.max_repair_passes)
+            final_verdict = "UNKNOWN"
+            final_blockers: List[str] = []
+            final_majors: List[Dict[str, Any]] = []
+            final_md = ""
+            repairs_used = 0
+            passed_all = False
+
+            for pass_idx in range(1, max_repairs + 2):
+                # Stripe #4: mechanical autofix before spending LLM turns on style/formatting
+                self.store.upsert_pr(ticket_id, pr.id, stage="autofix")
+                if repo_cfg.autofix_cmd.strip():
+                    run_repo_hook(repo_cfg.autofix_cmd, handle, timeout=180)
+
+                # Deterministic commit checkpoint so diff against base_branch reflects current work
+                commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
+
+                # Stripe #5: deterministic lint & test execution
+                lint_rc, lint_out = 0, ""
+                if repo_cfg.lint_cmd.strip():
+                    self.store.upsert_pr(ticket_id, pr.id, stage="lint")
+                    lint_rc, lint_out, _ = run_repo_hook(repo_cfg.lint_cmd, handle, timeout=300)
+
+                test_rc, test_out = 0, ""
+                if repo_cfg.test_cmd.strip():
+                    self.store.upsert_pr(ticket_id, pr.id, stage="test")
+                    test_rc, test_out, _ = run_repo_hook(repo_cfg.test_cmd, handle, timeout=600)
+
+                code_blockers: List[str] = []
+                if lint_rc != 0:
+                    code_blockers.append(f"lint_cmd failed (exit {lint_rc})")
+                if test_rc != 0:
+                    code_blockers.append(f"test_cmd failed (exit {test_rc})")
+
+                ver_res: Dict[str, Any] = {
+                    "ok": True,
+                    "verdict": "SKIPPED_NO_VERIGATE",
+                    "vrr_stop": {"decision": "STOP_PASS"},
+                    "code_blockers": [],
+                    "majors": [],
+                    "report_markdown": "",
+                    "cost_usd": 0.0,
+                }
+                if verigate_bin and lint_rc == 0 and test_rc == 0:
+                    self.store.upsert_pr(ticket_id, pr.id, stage="verigate")
+                    rem_cost = max(0.0, self.cfg.factory.max_cost_per_pr_usd - pr_cost)
+                    ver_res = run_verigate_pass(
+                        handle.worktree_path,
+                        pr=pr,
+                        base_branch=base_branch,
+                        verigate_bin=verigate_bin,
+                        claude_bin=claude_bin,
+                        cfg=self.cfg,
+                        repo_cfg=repo_cfg,
+                        env=handle.env,
+                        pr_dir=pr_dir,
+                        pass_num=pass_idx,
+                        max_passes=max_repairs + 1,
+                        has_seal=has_seal,
+                        remaining_cost_usd=rem_cost,
+                    )
+                    pr_cost += float(ver_res.get("cost_usd") or 0.0)
+                    self.store.add_cost(ticket_id, pr.id, float(ver_res.get("cost_usd") or 0.0))
+                    code_blockers.extend(ver_res.get("code_blockers") or [])
+
+                final_verdict = str(ver_res.get("verdict") or "UNKNOWN")
+                final_blockers = code_blockers
+                final_majors = list(ver_res.get("majors") or [])
+                final_md = str(ver_res.get("report_markdown") or "")
+
+                if not code_blockers:
+                    passed_all = True
+                    break
+
+                # Enforce hard repair cap + VRR-Stop
+                vrr_dec = str((ver_res.get("vrr_stop") or {}).get("decision") or "")
+                if pass_idx > max_repairs:
+                    self._log(ticket_id, "verify", "warn", f"{pr.id} hit max_repair_passes ({max_repairs})", pr_id=pr.id)
+                    break
+                if vrr_dec in ("STOP_STALLED", "STOP_REGRESSING", "STOP_CAP"):
+                    self._log(ticket_id, "verify", "warn", f"{pr.id} halted by VRR-Stop: {vrr_dec}", pr_id=pr.id)
+                    break
+                if self.cfg.factory.max_cost_per_pr_usd > 0 and pr_cost >= self.cfg.factory.max_cost_per_pr_usd:
+                    self._log(ticket_id, "verify", "warn", f"{pr.id} hit cost cap (${pr_cost:.2f})", pr_id=pr.id)
+                    break
+
+                # Bounded repair turn
+                repairs_used += 1
+                self.store.upsert_pr(ticket_id, pr.id, stage=f"repair-{repairs_used}", repair_pass=repairs_used)
+                rep_hr = run_claude_headless(
+                    build_repair_prompt(
+                        plan,
+                        pr,
+                        pass_num=repairs_used,
+                        max_passes=max_repairs,
+                        code_blockers=code_blockers,
+                        lint_output=lint_out if lint_rc != 0 else "",
+                        test_output=test_out if test_rc != 0 else "",
+                        verigate_summary=final_md,
+                    ),
+                    handle.worktree_path,
+                    claude_bin=claude_bin,
+                    model=self.cfg.factory.model,
+                    allowed_tools=self.cfg.factory.allowed_tools,
+                    mcp_config=repo_cfg.mcp_config,
+                    max_turns=min(self.cfg.factory.max_turns, 25),
+                    max_cost_usd=max(0.5, self.cfg.factory.max_cost_per_pr_usd - pr_cost),
+                    stall_timeout_sec=self.cfg.factory.stall_timeout_sec,
+                    job_timeout_sec=self.cfg.factory.job_timeout_sec,
+                    context_limit_tokens=self.cfg.factory.context_limit_tokens,
+                    env=handle.env,
+                    transcript_path=pr_dir / f"repair-{repairs_used}.jsonl",
+                    max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+                )
+                pr_cost += rep_hr.cost_usd
+                self.store.add_cost(ticket_id, pr.id, rep_hr.cost_usd)
+                if not rep_hr.ok:
+                    final_blockers.append(f"Repair failed ({rep_hr.failure_kind}): {rep_hr.failure_message}")
+                    break
+
+            # 3. Deterministic commit, push & Draft PR creation
+            commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
+            ok_push, push_msg = push_branch(
+                handle.worktree_path,
+                branch_name,
+                local_only=self.cfg.factory.local_only,
+            )
+            if not ok_push:
+                final_blockers.append(push_msg)
+
+            pr_status = "DRAFT_OPEN" if passed_all and ok_push else "BLOCKED"
+            elapsed = round(time.monotonic() - t0, 2)
+            pr_body = _format_pr_body(
+                plan,
+                pr,
+                base_branch,
+                status=pr_status,
+                verdict=final_verdict,
+                code_blockers=final_blockers,
+                majors=final_majors,
+                verigate_md=final_md,
+                cost_usd=pr_cost,
+                elapsed_sec=elapsed,
+                repair_passes=repairs_used,
+            )
+            labels = ("needs-human",) if pr_status == "BLOCKED" else ()
+            pr_res = create_or_update_draft_pr(
+                handle.worktree_path,
+                gh_bin=gh_bin,
+                base_branch=base_branch,
+                head_branch=branch_name,
+                title=f"[{ticket_id}] {pr.title}",
+                body=pr_body,
+                labels=labels,
+                local_only=self.cfg.factory.local_only,
+            )
+            self.store.upsert_pr(
+                ticket_id,
+                pr.id,
+                status=pr_status,
+                stage="delivered" if pr_status == "DRAFT_OPEN" else "blocked",
+                base_branch=base_branch,
+                pr_number=pr_res.get("pr_number"),
+                pr_url=pr_res.get("pr_url"),
+                pr_base=base_branch,
+                repair_pass=repairs_used,
+                last_verdict=final_verdict,
+                blockers=final_blockers,
+                majors=final_majors,
+                error="; ".join(final_blockers) if final_blockers else "",
+            )
+            self._log(
+                ticket_id,
+                "deliver",
+                "info" if pr_status == "DRAFT_OPEN" else "warn",
+                f"{pr.id} -> {pr_status} ({final_verdict}, push={push_msg}, cost=${pr_cost:.2f})",
+                pr_id=pr.id,
+            )
+            return {"ok": pr_status == "DRAFT_OPEN", "pr_id": pr.id, "status": pr_status, "verdict": final_verdict}
+        except SandboxError as exc:
+            self.store.upsert_pr(ticket_id, pr.id, status="FAILED", stage="sandbox_up", error=str(exc))
+            self._log(ticket_id, "sandbox_up", "error", str(exc), pr_id=pr.id)
+            return {"ok": False, "pr_id": pr.id, "status": "FAILED", "error": str(exc)}
+        finally:
+            if handle is not None:
+                warns = self.sandboxes.close_sandbox(handle)
+                for w in warns:
+                    self._log(ticket_id, "teardown", "warn", w, pr_id=pr.id)
+
+    # ------------------------------------------------------------------
+    # Phase 3: Squash-merge stack sync & Verigate rebase-seal
+    # ------------------------------------------------------------------
+
+    def sync_ticket(self, ticket_id: str) -> Dict[str, Any]:
+        plan = self._load_plan(ticket_id)
+        if plan is None:
+            return {"ok": False, "ticketId": ticket_id, "error": f"No saved plan for {ticket_id}"}
+        gh_bin = discover_gh_bin(self.cfg.factory)
+        verigate_bin = discover_verigate_bin(self.cfg.factory)
+        pr_rows = {r["pr_id"]: r for r in self.store.list_prs(ticket_id)}
+        actions: List[Dict[str, Any]] = []
+
+        # Detect merged parent PRs
+        for pr in plan.prs:
+            row = pr_rows.get(pr.id)
+            if not row or row["status"] != "DRAFT_OPEN":
+                continue
+            repo_cfg = self.cfg.repos[pr.repo]
+            state = get_pr_state(repo_cfg.path, gh_bin, row.get("pr_number"))
+            if state == "MERGED" or (
+                self.cfg.factory.local_only
+                and row.get("branch_name")
+                and is_ancestor(repo_cfg.path, str(row["branch_name"]), repo_cfg.base_branch)
+            ):
+                self.store.upsert_pr(ticket_id, pr.id, status="MERGED", stage="merged")
+                pr_rows[pr.id]["status"] = "MERGED"
+                actions.append({"pr_id": pr.id, "action": "MARKED_MERGED"})
+
+        # Rebase stacked children whose same-repo parent is now MERGED
+        for pr in plan.prs:
+            row = pr_rows.get(pr.id)
+            parent = same_repo_parent(pr, plan)
+            if not row or parent is None:
+                continue
+            parent_row = pr_rows.get(parent.id)
+            if not parent_row or parent_row["status"] != "MERGED":
+                continue
+            repo_cfg = self.cfg.repos[pr.repo]
+            if row.get("base_branch") == repo_cfg.base_branch:
+                continue
+            old_up = str(row.get("base_branch") or parent_row.get("branch_name") or "")
+            ok_rb, rb_msg = rebase_branch_onto(
+                repo_cfg.path,
+                str(row["branch_name"]),
+                repo_cfg.base_branch,
+                old_up,
+                self.store.state_dir,
+                local_only=self.cfg.factory.local_only,
+            )
+            if not ok_rb:
+                actions.append({"pr_id": pr.id, "action": "REBASE_FAILED", "detail": rb_msg})
+                self._log(ticket_id, "sync", "error", f"{pr.id} rebase failed: {rb_msg}", pr_id=pr.id)
+                continue
+            retarget_pr_base(repo_cfg.path, gh_bin, row.get("pr_number"), repo_cfg.base_branch)
+            seal_ok, seal_msg = rebase_repo_seal(repo_cfg.path, repo_cfg.base_branch, verigate_bin)
+            self.store.upsert_pr(ticket_id, pr.id, base_branch=repo_cfg.base_branch, pr_base=repo_cfg.base_branch)
+            actions.append({
+                "pr_id": pr.id,
+                "action": "REBASED",
+                "newBase": repo_cfg.base_branch,
+                "detail": rb_msg,
+                "seal": seal_msg if seal_ok else f"warn: {seal_msg}",
+            })
+            self._log(ticket_id, "sync", "info", f"{pr.id} rebased onto {repo_cfg.base_branch} ({rb_msg})", pr_id=pr.id)
+
+        return {"ok": True, "ticketId": ticket_id, "actions": actions}

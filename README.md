@@ -1,0 +1,41 @@
+# Forge
+
+Local, zero-infra, **1-ticket → multi-PR** software factory built on deterministic **Stripe-style Blueprints** and **Verigate**.
+
+- **Zero external dependencies:** Pure Python 3.9+ stdlib + SQLite (no Docker, no Temporal server).
+- **BYO Ticketing CLI:** Wrap any internal ticketing CLI via `forge.toml` (`fetch_cmd`, `comment_cmd`, `status_cmd`, optional `hydrate_cmd`).
+- **Deterministic rails around AI:** Python owns sandboxes (`git worktree` + per-slot DB setup/teardown), `autofix_cmd`, `lint_cmd`, `test_cmd`, Verigate verification, git commits, pushing, stacked Draft PRs, and hard retry caps (`max_repair_passes` + VRR-Stop).
+- **Isolated headless harness:** Runs `claude -p` with `--setting-sources ""`, `--strict-mcp-config` (empty MCP by default, or an optional scoped `mcp_config`), sanitized env vars, transcript logging, and cause-aware retries (`RATE_LIMITED`, `STALLED`, `CONTEXT_PRESSURE`, `COST_CAP`).
+- **Multi-PR stacking out of the box:** Parallel PRs run concurrently across local slots; dependent same-repo PRs stack immediately onto their parent branch, and `forge sync` rebases + re-targets PRs and re-anchors Verigate seals after squash-merges.
+
+## Quick Start
+
+```bash
+# Optional: put bin/forge on PATH or install editable
+pip install -e .
+
+forge init                    # creates forge.toml
+forge doctor                  # checks git, gh, claude, verigate, config
+forge run TICKET-420          # fetches ticket, drafts PR DAG + edge-case questions, pauses
+forge approve TICKET-420 --answers "1. Only active+paused count. 2. NULL = unlimited."
+forge status TICKET-420
+forge logs TICKET-420
+forge sync TICKET-420         # after squash-merging parent PR(s)
+forge clean                   # remove orphan worktrees / slot locks
+```
+
+See [examples/forge.toml](examples/forge.toml) for a multi-repo Elixir/Phoenix + Next.js setup.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `forge init` | Create a starter `forge.toml` |
+| `forge doctor` | Check local binaries (`git`, `gh`, `claude`, `verigate`) and config |
+| `forge run <ticket-id>` | Intake ticket, draft PR DAG + status/enum edge-case questions, pause at `PAUSED_APPROVAL` |
+| `forge approve <ticket-id>` | Save answers, seal scoped Verigate holdouts, run PR DAG in parallel, open Draft PRs |
+| `forge resume <ticket-id>` | Re-queue blocked/failed PRs and continue from SQLite checkpoint |
+| `forge sync <ticket-id>` | Detect merged parents, rebase stacked child branches, re-target PR bases, rebase seals |
+| `forge status [ticket-id]` | Show run/PR status, cost, verdicts, and active slots |
+| `forge logs <ticket-id>` | Show event log timeline |
+| `forge clean [--force]` | Sweep orphan worktrees, test DBs, and stale slot rows |
