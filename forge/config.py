@@ -140,12 +140,21 @@ class EgmConfig:
 
 
 @dataclass
+class PolishConfig:
+    simplify: bool = False
+    overengineering: bool = False
+    model: Optional[str] = None
+    max_cost_usd: float = 1.5
+
+
+@dataclass
 class ForgeConfig:
     config_path: Optional[Path]
     factory: FactorySettings
     tracker: TrackerConfig
     repos: Dict[str, RepoConfig] = field(default_factory=dict)
     egm: EgmConfig = field(default_factory=EgmConfig)
+    polish: PolishConfig = field(default_factory=PolishConfig)
 
     @property
     def resolved_state_dir(self) -> Path:
@@ -479,7 +488,15 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         max_review_cost_usd=max(0.1, float(e_raw.get("max_review_cost_usd", 2.0))),
     )
 
-    return ForgeConfig(config_path=cfg_path, factory=factory, tracker=tracker, repos=repos, egm=egm)
+    p_raw = data.get("polish") if isinstance(data.get("polish"), dict) else {}
+    polish = PolishConfig(
+        simplify=bool(p_raw.get("simplify", False)),
+        overengineering=bool(p_raw.get("overengineering", False)),
+        model=str(p_raw["model"]).strip() if p_raw.get("model") and str(p_raw["model"]).strip() else None,
+        max_cost_usd=max(0.1, float(p_raw.get("max_cost_usd", 1.5))),
+    )
+
+    return ForgeConfig(config_path=cfg_path, factory=factory, tracker=tracker, repos=repos, egm=egm, polish=polish)
 
 
 def build_sanitized_env(repo: RepoConfig, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:

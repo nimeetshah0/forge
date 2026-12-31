@@ -34,6 +34,8 @@ class TestConfigAndStore(unittest.TestCase):
             cfg.egm.reviewers,
             ["codebase_details", "implementation_readiness", "design_critic"],
         )
+        self.assertTrue(cfg.polish.simplify)
+        self.assertTrue(cfg.polish.overengineering)
 
     def test_build_sanitized_env_strips_secrets_and_claudecode(self) -> None:
         repo = RepoConfig(name="app", path=Path("."), strip_env=["PROD_*", "AWS_SECRET_*"])
@@ -184,6 +186,31 @@ drift_report = true
             bad_rev.write_text('[egm]\nmode = "lean"\nreviewers = ["not-a-reviewer"]\n', encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_config(bad_rev)
+
+    def test_polish_config_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "forge.toml"
+            cfg_p.write_text(
+                """
+[polish]
+simplify = true
+overengineering = false
+model = "custom-polish-model"
+max_cost_usd = 2.25
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_p)
+            self.assertTrue(cfg.polish.simplify)
+            self.assertFalse(cfg.polish.overengineering)
+            self.assertEqual(cfg.polish.model, "custom-polish-model")
+            self.assertAlmostEqual(cfg.polish.max_cost_usd, 2.25)
+
+            empty_p = Path(tmp) / "empty.toml"
+            empty_p.write_text("[factory]\nmax_parallel_slots = 1\n", encoding="utf-8")
+            empty_cfg = load_config(empty_p)
+            self.assertFalse(empty_cfg.polish.simplify)
+            self.assertFalse(empty_cfg.polish.overengineering)
 
 
 if __name__ == "__main__":

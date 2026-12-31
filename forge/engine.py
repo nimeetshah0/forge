@@ -49,6 +49,7 @@ from .planner import (
     same_repo_parent,
     validate_plan,
 )
+from .polish import run_polish_stage
 from .runner import extract_json_block, run_claude_headless
 from .sandbox import SandboxError, SandboxHandle, SandboxManager, run_repo_hook
 from .store import ForgeStore, safe_slug
@@ -842,6 +843,42 @@ class ForgeEngine:
                     self._say(pr.id, f"BLOCKED during implement: {err_msg} (details: {impl_log})")
                     return {"ok": False, "pr_id": pr.id, "status": "BLOCKED", "error": err_msg}
                 self._say(pr.id, f"Implemented (${impl_hr.cost_usd:.2f})")
+
+                # 1b. Optional post-implement polish (Simplify + Over-Engineering) before verification
+                commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
+                if (self.cfg.polish.simplify or self.cfg.polish.overengineering) and claude_bin:
+                    self.store.upsert_pr(ticket_id, pr.id, stage="polish")
+                    pol_res = run_polish_stage(
+                        plan=plan,
+                        pr=pr,
+                        worktree=handle.worktree_path,
+                        base_ref=base_ref,
+                        cfg=self.cfg,
+                        repo_cfg=repo_cfg,
+                        claude_bin=claude_bin,
+                        pr_dir=pr_dir,
+                        env=handle.env,
+                        progress=lambda m, _pid=pr.id: self._say(_pid, m),
+                    )
+                    p_cost = float(pol_res.get("cost_usd") or 0.0)
+                    pr_cost += p_cost
+                    self.store.add_cost(ticket_id, pr.id, p_cost)
+                    self._log(
+                        ticket_id,
+                        "polish",
+                        "info",
+                        f"{pr.id} polish: simplified={pol_res.get('simplified', False)}, "
+                        f"overeng_findings={pol_res.get('overeng_findings', False)}, "
+                        f"overeng_applied={pol_res.get('overeng_applied', False)}",
+                        pr_id=pr.id,
+                        cost_usd=p_cost,
+                    )
+                    if pol_res.get("ran"):
+                        self._say(
+                            pr.id,
+                            f"Polish done: simplified={pol_res.get('simplified', False)}, "
+                            f"over-engineering trimmed={pol_res.get('overeng_applied', False)} (${p_cost:.2f})",
+                        )
 
                 # 2. Deterministic autofix -> lint -> test -> Verigate -> bounded repair loop
                 max_repairs = max(0, self.cfg.factory.max_repair_passes)

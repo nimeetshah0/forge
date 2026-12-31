@@ -8,6 +8,7 @@ Local, zero-infra, **1-ticket → multi-PR** software factory built on determini
 - **Isolated headless harness:** Runs `claude -p` with `--setting-sources ""`, `--strict-mcp-config` (empty MCP by default, or an optional scoped `mcp_config`), sanitized env vars, transcript logging, and cause-aware retries (`RATE_LIMITED`, `STALLED`, `CONTEXT_PRESSURE`, `COST_CAP`).
 - **Multi-PR stacking out of the box:** Parallel PRs run concurrently across local slots; dependent same-repo PRs stack immediately onto their parent branch, and `forge sync` rebases + re-targets PRs and re-anchors Verigate seals after squash-merges.
 - **EGM design + Goldfish review (`[egm]`):** Auto-drafts using `google/elephant-goldfish-model`'s design template (no brainstorm loop required), runs parallel isolated Goldfish (`codebase_details`, `implementation_readiness`, `design_critic`), resolves findings headlessly (`PROPOSE_FIX` / `CONTEST` / `ESCALATE` into approval questions), and supports `--spec design_draft.md` handoff from interactive `/egm-draft` plus optional post-PR `drift_report`.
+- **Post-implement polish (`[polish]`):** Runs a behavior-preserving Simplify pass and a read-only Over-Engineering review (+ safe cuts) before lint/tests/Verigate, so every simplification is automatically verified.
 
 ## Quick Start
 

@@ -32,6 +32,13 @@ reviewers = ["codebase_details", "implementation_readiness", "design_critic"]
 spec_reviewers = ["codebase_details", "implementation_readiness"]
 drift_report = false  # optional post-PR check comparing PR diff against design.md
 
+[polish]
+# Post-implement, pre-verification cleanup (both edits are verified by lint/tests/Verigate)
+simplify = true
+overengineering = true
+# model = ""  # optional model override for polish passes
+max_cost_usd = 1.5
+
 [repos.backend]
 path = "../my-backend"
 base_branch = "main"

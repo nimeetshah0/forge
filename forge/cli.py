@@ -48,6 +48,13 @@ reviewers = ["codebase_details", "implementation_readiness", "design_critic"]
 spec_reviewers = ["codebase_details", "implementation_readiness"]
 drift_report = false
 
+[polish]
+# Post-implement, pre-verification cleanup passes
+simplify = true
+overengineering = true
+# model = ""  # optional override for polish passes
+max_cost_usd = 1.5
+
 [repos.app]
 path = "."
 base_branch = "main"
@@ -106,6 +113,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "reviewers": list(cfg.egm.reviewers),
             "driftReport": cfg.egm.drift_report,
         },
+        "polish": {
+            "simplify": cfg.polish.simplify,
+            "overengineering": cfg.polish.overengineering,
+            "model": cfg.polish.model,
+        },
         "repos": sorted(cfg.repos.keys()),
     }
     if args.json:
@@ -120,6 +132,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"claude:   {payload['claude'] or 'not found'}")
         print(f"verigate: {payload['verigate'] or 'not found'}")
         print(f"EGM:      mode={cfg.egm.mode} plugin={payload['egm']['pluginDir'] or 'built-in fallback'}")
+        print(f"Polish:   simplify={cfg.polish.simplify} overengineering={cfg.polish.overengineering}")
         print(f"Repos:    {', '.join(payload['repos']) or '(none)'}")
     return 0
 
@@ -152,6 +165,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_approve(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
+    if args.no_polish:
+        eng.cfg.polish.simplify = False
+        eng.cfg.polish.overengineering = False
     res = eng.approve_ticket(
         args.ticket_id,
         answers=args.answers or "",
@@ -170,6 +186,9 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
 def _cmd_resume(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
+    if args.no_polish:
+        eng.cfg.polish.simplify = False
+        eng.cfg.polish.overengineering = False
     res = eng.resume_ticket(args.ticket_id)
     if args.json:
         print(json.dumps(res, indent=2))
@@ -288,10 +307,12 @@ def build_parser() -> argparse.ArgumentParser:
     c_app.add_argument("--answers-file", default=None)
     c_app.add_argument("--skip-seal", action="store_true")
     c_app.add_argument("--no-reconcile", action="store_true", help="Skip rewriting plan.json from approval answers before sealing.")
+    c_app.add_argument("--no-polish", action="store_true", help="Skip post-implement simplify and over-engineering passes.")
     c_app.add_argument("--json", action="store_true")
 
     c_res = sub.add_parser("resume", parents=[common], help="Resume a blocked or interrupted ticket run.")
     c_res.add_argument("ticket_id")
+    c_res.add_argument("--no-polish", action="store_true", help="Skip post-implement simplify and over-engineering passes.")
     c_res.add_argument("--json", action="store_true")
 
     c_sync = sub.add_parser("sync", parents=[common], help="Detect merged parent PRs, rebase stacked children, and rebase Verigate seals.")
