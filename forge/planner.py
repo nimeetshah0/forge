@@ -235,12 +235,47 @@ def build_plan_prompt(
     return "\n".join(parts)
 
 
+def build_reconcile_plan_prompt(
+    plan: TicketPlan,
+    answers_text: str,
+    repos: Dict[str, RepoConfig],
+) -> str:
+    repo_list = "\n".join(
+        f"- `{name}`: path=`{r.path}`, base_branch=`{r.base_branch}`"
+        for name, r in repos.items()
+    )
+    return "\n".join(
+        [
+            "You are reconciling an existing `forge` multi-PR plan with confirmed human decisions.",
+            "Inspect the repository read-only as needed (do NOT edit any files).",
+            "Rewrite `prs` and `design_markdown` so every PR's `title`, `summary`, `target_files`, `acceptance_criteria`, and `design_markdown` are 100% consistent with the Confirmed Human Decisions below.",
+            "Remove or overwrite any draft assumption contradicted by the human decisions.",
+            "If the human decisions expand scope (for example, adding a new UI tab or a batch presence endpoint), split or add stacked PRs keeping a valid acyclic DAG with at most 1 same-repo parent per PR.",
+            "Specify exact module/function return-type contracts in `acceptance_criteria` so clean-room holdout tests and implementers agree on shapes (camelCase DTOs vs raw payloads, error codes, null/empty behavior).",
+            "",
+            "Return ONLY valid JSON matching the `TicketPlan` schema (`\"questions\": []`).",
+            "",
+            f"## Configured Repos\n{repo_list}",
+            "",
+            "## Current Draft Plan JSON",
+            "```json",
+            json.dumps(plan.to_dict(), indent=2),
+            "```",
+            "",
+            "## Confirmed Human Decisions",
+            answers_text.strip(),
+        ]
+    )
+
+
 def build_eval_author_prompt(
     brief_path: str,
     sealed_dir: str,
     repo_name: str,
     prs_for_repo: Sequence[PlanPR],
     base_branch: str,
+    *,
+    verigate_bin: str = "verigate",
 ) -> str:
     scope_lines = "\n".join(
         f"- `{p.scope_tag}` ({p.id}): {p.title}"
@@ -251,10 +286,11 @@ def build_eval_author_prompt(
             "You are the clean-room `verigate-eval-author` Goldfish.",
             f"Read ONLY `{brief_path}` and minimal test-runner config (do NOT read production implementation bodies).",
             f"Write black-box sealed acceptance holdout test file(s) strictly inside `{sealed_dir}` for repo `{repo_name}`.",
+            "If that directory already contains holdout files from an unrelated earlier ticket, pass ONLY the newly written holdout file(s) to `acceptance seal` (and use a dedicated runner script if needed).",
             "Tag each holdout test file (or test block) with the matching scope tag so each PR runs its own slice:",
             scope_lines,
             "Use `# verigate-scope: <tag>` (Python/Elixir) or `// verigate-scope: <tag>` (TS/JS).",
-            f"Then run: `verigate acceptance seal --repo . --base {base_branch} --holdout <sealed_file> --test-cmd \"... {{holdout}}\" --strict --json`",
+            f"Then run: `{verigate_bin} acceptance seal --repo . --base {base_branch} --holdout <sealed_file> --test-cmd \"... {{holdout}}\" --strict --json`",
             "Never modify production files or pre-existing tests. Reply with seal status, assertion count, and category summary ONLY (never paste holdout source code).",
         ]
     )
@@ -292,7 +328,7 @@ def build_skeptic_prompt(brief_path: str) -> str:
     return "\n".join(
         [
             "You are the isolated white-box `verigate-skeptic` Goldfish reviewer.",
-            f"Read `{brief_path}` first, then inspect referenced untouched callers/files as needed (read-only).",
+            f"Use the Read tool (never Bash/cat) to read `{brief_path}` first, then inspect referenced untouched callers/files using Read/Grep/Glob only (read-only).",
             "Do NOT edit any files. Apply strict severity calibration:",
             "- `BLOCKER`: confirmed logic bug, data corruption/duplication, wrong error contract, crash on valid input, auth/security bug, or stuck state.",
             "- `MAJOR`: real non-blocking risk or partial regression with a concrete trigger.",
@@ -326,6 +362,8 @@ def build_repair_prompt(
     lint_output: str = "",
     test_output: str = "",
     verigate_summary: str = "",
+    redacted_holdout_output: str = "",
+    catch_findings: str = "",
 ) -> str:
     blockers_txt = "\n".join(f"- {b}" for b in code_blockers) or "- (see lint/test failures below)"
     parts = [
@@ -339,6 +377,10 @@ def build_repair_prompt(
         parts.extend(["", f"## Lint Failure\n```\n{lint_output[-2500:]}\n```"])
     if test_output.strip():
         parts.extend(["", f"## Test Failure\n```\n{test_output[-3000:]}\n```"])
+    if redacted_holdout_output.strip():
+        parts.extend(["", f"## Redacted Holdout Failure Output (Firewall-Safe)\n```\n{redacted_holdout_output[-3000:]}\n```"])
+    if catch_findings.strip():
+        parts.extend(["", f"## Catch Findings & Unverified PR Failures\n{catch_findings[-2500:]}"])
     if verigate_summary.strip():
         parts.extend(["", f"## Verigate Summary (Holdouts Redacted)\n{verigate_summary[-3500:]}"])
     return "\n".join(parts)

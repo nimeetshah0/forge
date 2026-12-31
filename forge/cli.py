@@ -57,7 +57,8 @@ def _make_engine(args: argparse.Namespace) -> ForgeEngine:
     if args.state_dir:
         cfg.factory.state_dir = args.state_dir
     store = ForgeStore(cfg.resolved_state_dir)
-    return ForgeEngine(cfg, store)
+    progress_fn = None if getattr(args, "json", False) else (lambda msg: print(msg, file=sys.stderr, flush=True))
+    return ForgeEngine(cfg, store, progress_fn=progress_fn)
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -119,8 +120,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2))
     elif res.get("planMarkdown"):
         print(res["planMarkdown"])
+        print(f"\nPlan saved: {res.get('planPath')} | Logs: {eng.store.run_dir(args.ticket_id)}")
         if res.get("status") == "PAUSED_APPROVAL":
-            print(f"\n[forge] Paused for human sign-off. Run: forge approve {args.ticket_id} --answers \"...\"")
+            print(f"[forge] Paused for human sign-off. Run: forge approve {args.ticket_id} --answers \"...\"")
     elif res.get("summaryMarkdown"):
         print(res["summaryMarkdown"])
     elif res.get("error"):
@@ -135,6 +137,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         answers=args.answers or "",
         answers_file=Path(args.answers_file).resolve() if args.answers_file else None,
         skip_seal=args.skip_seal,
+        no_reconcile=args.no_reconcile,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -184,11 +187,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(json.dumps(payload, indent=2))
         else:
             print(f"{run_row['ticket_id']}: {run_row['status']} (${float(run_row['total_cost_usd'] or 0.0):.2f})")
+            print(f"  Details: {eng.store.run_dir(args.ticket_id)}")
             for p in prs:
                 print(
                     f"  - {p['pr_id']} [{p['repo_name']}] {p['status']} stage={p['stage']} "
                     f"base={p.get('base_branch') or '-'} verdict={p.get('last_verdict') or '-'}"
                 )
+                if p["status"] in ("BLOCKED", "FAILED") and p.get("error"):
+                    print(f"    error: {str(p['error']).splitlines()[0][:180]}")
         return 0
 
     runs = eng.store.list_runs()
@@ -260,6 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_app.add_argument("--answers", default=None)
     c_app.add_argument("--answers-file", default=None)
     c_app.add_argument("--skip-seal", action="store_true")
+    c_app.add_argument("--no-reconcile", action="store_true", help="Skip rewriting plan.json from approval answers before sealing.")
     c_app.add_argument("--json", action="store_true")
 
     c_res = sub.add_parser("resume", parents=[common], help="Resume a blocked or interrupted ticket run.")

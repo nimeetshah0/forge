@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .config import (
     ForgeConfig,
@@ -31,6 +32,7 @@ from .planner import (
     TicketPlan,
     build_implement_prompt,
     build_plan_prompt,
+    build_reconcile_plan_prompt,
     build_repair_prompt,
     ready_prs,
     resolve_base_branch,
@@ -110,11 +112,27 @@ def _branch_name_for(ticket_id: str, pr_id: str) -> str:
 
 
 class ForgeEngine:
-    def __init__(self, cfg: ForgeConfig, store: ForgeStore) -> None:
+    def __init__(
+        self,
+        cfg: ForgeConfig,
+        store: ForgeStore,
+        *,
+        progress_fn: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self.cfg = cfg
         self.store = store
         self.tracker = TrackerAdapter(cfg.tracker)
         self.sandboxes = SandboxManager(store, cfg)
+        self._progress_fn = progress_fn
+        self._progress_lock = threading.Lock()
+
+    def _say(self, prefix: str, message: str) -> None:
+        if self._progress_fn is None:
+            return
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] [{prefix}] {message}"
+        with self._progress_lock:
+            self._progress_fn(line)
 
     def _log(
         self,
@@ -138,7 +156,7 @@ class ForgeEngine:
         except json.JSONDecodeError:
             return None
 
-    def _save_plan(self, ticket_id: str, plan: TicketPlan) -> Path:
+    def _save_plan(self, ticket_id: str, plan: TicketPlan, *, update_pending: bool = False) -> Path:
         rdir = self.store.run_dir(ticket_id)
         plan_path = rdir / "plan.json"
         plan_path.write_text(json.dumps(plan.to_dict(), indent=2) + "\n", encoding="utf-8")
@@ -147,7 +165,7 @@ class ForgeEngine:
         self.store.upsert_run(ticket_id, plan_json=json.dumps(plan.to_dict()))
         for pr in plan.prs:
             existing = self.store.get_pr(ticket_id, pr.id)
-            if existing is None:
+            if existing is None or (update_pending and existing.get("status") == "PENDING"):
                 self.store.upsert_pr(
                     ticket_id,
                     pr.id,
@@ -161,6 +179,8 @@ class ForgeEngine:
                     status="PENDING",
                     stage="planned",
                 )
+        if update_pending:
+            self.store.prune_pending_prs(ticket_id, [p.id for p in plan.prs])
         return plan_path
 
     # ------------------------------------------------------------------
@@ -189,6 +209,7 @@ class ForgeEngine:
             error="",
         )
         self._log(ticket_id, "intake", "info", f"Starting forge intake for {ticket_id}")
+        self._say(ticket_id, f"Fetching ticket {ticket_id}...")
 
         ticket = self.tracker.fetch(ticket_id)
         rdir = self.store.run_dir(ticket_id)
@@ -203,12 +224,14 @@ class ForgeEngine:
             plan_data = json.loads(plan_file.read_text(encoding="utf-8"))
             plan = TicketPlan.from_dict(plan_data, fallback_ticket_id=ticket_id)
             plan_cost = 0.0
+            self._say(ticket_id, f"Loaded plan from {plan_file}")
         else:
             claude_bin = discover_claude_bin(self.cfg.factory)
             first_repo = next(iter(self.cfg.repos.values()))
             extra_dirs = [r.path for r in list(self.cfg.repos.values())[1:] if r.path.is_dir()]
             env = build_sanitized_env(first_repo)
             prompt = build_plan_prompt(ticket, self.cfg.repos, hydrated_context=hydrated, spec_text=spec_text)
+            self._say(ticket_id, f"Drafting multi-PR plan... (details: {rdir / 'plan.jsonl'})")
             hr = run_claude_headless(
                 prompt,
                 first_repo.path,
@@ -256,6 +279,10 @@ class ForgeEngine:
 
         self.store.upsert_run(ticket_id, status="PAUSED_APPROVAL", error="")
         self._log(ticket_id, "plan", "info", f"Drafted {len(plan.prs)}-PR plan; paused for human approval")
+        self._say(
+            ticket_id,
+            f"Drafted {len(plan.prs)}-PR plan (${plan_cost:.2f}) — saved to {plan_path} (design: {rdir / 'design.md'})",
+        )
 
         if dry_run or not auto_approve:
             return {
@@ -281,6 +308,7 @@ class ForgeEngine:
         answers: str = "",
         answers_file: Optional[Path] = None,
         skip_seal: bool = False,
+        no_reconcile: bool = False,
     ) -> Dict[str, Any]:
         run_row = self.store.get_run(ticket_id)
         if run_row is None:
@@ -305,13 +333,75 @@ class ForgeEngine:
             eff_answers = (eff_answers + "\n\n" + file_txt).strip() if eff_answers else file_txt
         if eff_answers:
             (rdir / "answers.md").write_text(eff_answers + "\n", encoding="utf-8")
-        self.store.upsert_run(ticket_id, status="RUNNING", answers_text=eff_answers, error="")
-        self.tracker.set_status(ticket_id, "forge-running")
+
+        verigate_bin = discover_verigate_bin(self.cfg.factory)
+        claude_bin = discover_claude_bin(self.cfg.factory)
+
+        # Reconcile plan.json & design.md against human answers before sealing/coding
+        if eff_answers and not no_reconcile and claude_bin:
+            self.store.upsert_run(ticket_id, status="RECONCILING", answers_text=eff_answers, error="")
+            self._log(ticket_id, "reconcile", "info", "Reconciling plan with human answers")
+            reconcile_log = rdir / "reconcile-plan.jsonl"
+            self._say(ticket_id, f"Reconciling plan with your answers... (details: {reconcile_log})")
+            first_repo = next(iter(self.cfg.repos.values()))
+            extra_dirs = [r.path for r in list(self.cfg.repos.values())[1:] if r.path.is_dir()]
+            rec_hr = run_claude_headless(
+                build_reconcile_plan_prompt(plan, eff_answers, self.cfg.repos),
+                first_repo.path,
+                claude_bin=claude_bin,
+                model=self.cfg.factory.model,
+                allowed_tools=["Read", "Grep", "Glob"],
+                add_dirs=extra_dirs,
+                mcp_config=first_repo.mcp_config,
+                max_turns=min(self.cfg.factory.max_turns, 12),
+                max_cost_usd=min(self.cfg.factory.max_cost_per_pr_usd, 3.0),
+                stall_timeout_sec=self.cfg.factory.stall_timeout_sec,
+                job_timeout_sec=min(self.cfg.factory.job_timeout_sec, 600),
+                context_limit_tokens=self.cfg.factory.context_limit_tokens,
+                env=build_sanitized_env(first_repo),
+                transcript_path=reconcile_log,
+                max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+            )
+            self.store.add_cost(ticket_id, None, rec_hr.cost_usd)
+            reconciled = False
+            if rec_hr.ok:
+                parsed = extract_json_block(rec_hr.text, expect="dict")
+                if isinstance(parsed, dict):
+                    cand_plan = TicketPlan.from_dict(parsed, fallback_ticket_id=ticket_id)
+                    cand_errs = validate_plan(cand_plan, self.cfg.repos)
+                    if not cand_errs:
+                        plan = cand_plan
+                        self._save_plan(ticket_id, plan, update_pending=True)
+                        reconciled = True
+                        pr_list = ", ".join(f"{p.id} ({p.repo})" for p in plan.prs)
+                        self._log(
+                            ticket_id,
+                            "reconcile",
+                            "info",
+                            f"Reconciled plan: {len(plan.prs)} PR(s) [{pr_list}]",
+                            cost_usd=rec_hr.cost_usd,
+                        )
+                        self._say(
+                            ticket_id,
+                            f"Plan reconciled: {len(plan.prs)} PR(s) [{pr_list}] (${rec_hr.cost_usd:.2f}, details: {rdir / 'plan.json'})",
+                        )
+            if not reconciled:
+                self._log(
+                    ticket_id,
+                    "reconcile",
+                    "warn",
+                    f"Plan reconciliation skipped/fallback (keeping draft plan): {rec_hr.failure_message or 'invalid JSON/DAG'}",
+                    cost_usd=rec_hr.cost_usd,
+                )
+                self._say(
+                    ticket_id,
+                    f"WARN Plan reconciliation fell back to draft plan (details: {reconcile_log})",
+                )
 
         # Seal holdouts once per repo in the plan (unless skipped)
         seal_status: Dict[str, bool] = {}
-        verigate_bin = discover_verigate_bin(self.cfg.factory)
-        claude_bin = discover_claude_bin(self.cfg.factory)
+        self.store.upsert_run(ticket_id, status="SEALING", answers_text=eff_answers, error="")
+        self.tracker.set_status(ticket_id, "forge-running")
         if not skip_seal and verigate_bin and claude_bin:
             spec_for_seal = rdir / "design_with_answers.md"
             design_body = plan.design_markdown.strip() or _format_plan_markdown(plan)
@@ -324,6 +414,9 @@ class ForgeEngine:
                 prs_by_repo.setdefault(p.repo, []).append(p)
             for rname, r_prs in prs_by_repo.items():
                 rcfg = self.cfg.repos[rname]
+                seal_log = rdir / f"seal-{rname}.jsonl"
+                self._log(ticket_id, "seal", "info", f"Starting holdout seal for {rname}")
+                self._say(ticket_id, f"Sealing Verigate holdouts for {rname}... (details: {seal_log})")
                 s_res = seal_repo_holdouts(
                     repo_cfg=rcfg,
                     prs_for_repo=r_prs,
@@ -334,19 +427,28 @@ class ForgeEngine:
                     env=build_sanitized_env(rcfg),
                     run_dir=rdir,
                 )
-                self.store.add_cost(ticket_id, None, float(s_res.get("cost_usd") or 0.0))
+                s_cost = float(s_res.get("cost_usd") or 0.0)
+                self.store.add_cost(ticket_id, None, s_cost)
                 seal_status[rname] = bool(s_res.get("sealed"))
                 self._log(
                     ticket_id,
                     "seal",
                     "info" if s_res.get("ok") else "warn",
                     f"Holdout seal for `{rname}`: sealed={seal_status[rname]} {s_res.get('error', '')}".strip(),
-                    cost_usd=float(s_res.get("cost_usd") or 0.0),
+                    cost_usd=s_cost,
                 )
+                if seal_status[rname]:
+                    self._say(ticket_id, f"Holdouts sealed for {rname} (${s_cost:.2f})")
+                else:
+                    self._say(
+                        ticket_id,
+                        f"WARN Holdout seal failed for {rname}: {s_res.get('error') or 'unsealed'} (details: {seal_log})",
+                    )
             (rdir / "seals.json").write_text(json.dumps(seal_status, indent=2) + "\n", encoding="utf-8")
         else:
             self._log(ticket_id, "seal", "info", "Skipped holdout sealing (skip_seal or missing binary)")
 
+        self.store.upsert_run(ticket_id, status="RUNNING", answers_text=eff_answers, error="")
         return self._execute_dag(ticket_id, plan, eff_answers, seal_status)
 
     def resume_ticket(self, ticket_id: str) -> Dict[str, Any]:
@@ -440,6 +542,8 @@ class ForgeEngine:
                 f"- `{r['pr_id']}` [{r['repo_name']}]: {pr_ref} (base: `{r.get('base_branch') or '?'}`) "
                 f"| `{r['status']}` | `{r.get('last_verdict') or '-'}` | {majors_cnt} Major(s) | ${float(r.get('cost_usd') or 0.0):.2f}"
             )
+        rdir = self.store.run_dir(ticket_id)
+        summary_lines.append(f"Details & logs: {rdir} (or run: forge logs {ticket_id})")
         summary_md = "\n".join(summary_lines)
         self.tracker.comment(ticket_id, summary_md)
         self.tracker.set_status(ticket_id, "forge-done" if all_ok else "forge-needs-human")
@@ -448,6 +552,7 @@ class ForgeEngine:
             "ticketId": ticket_id,
             "status": run_status,
             "totalCostUsd": round(total_cost, 4),
+            "runDir": str(rdir),
             "prs": final_rows,
             "summaryMarkdown": summary_md,
         }
@@ -475,6 +580,7 @@ class ForgeEngine:
         try:
             handle = self.sandboxes.open_sandbox(ticket_id, pr.id, repo_cfg, branch_name, base_branch)
             self._log(ticket_id, "sandbox_up", "info", f"Opened slot-{handle.slot_id} ({branch_name} off {base_branch})", pr_id=pr.id)
+            self._say(pr.id, f"Opening worktree {branch_name} off {base_branch} (slot-{handle.slot_id})")
 
             parent_diff = ""
             if same_repo_parent(pr, plan) is not None:
@@ -482,7 +588,10 @@ class ForgeEngine:
                 parent_diff = diff_summary(repo_cfg.path, parent_base, base_branch)
 
             # 1. Implement node (agentic, bounded)
+            impl_log = pr_dir / "implement.jsonl"
             self.store.upsert_pr(ticket_id, pr.id, stage="implement")
+            self._log(ticket_id, "implement", "info", f"Starting implementation for {pr.id}", pr_id=pr.id)
+            self._say(pr.id, f"Implementing... (details: {impl_log})")
             impl_hr = run_claude_headless(
                 build_implement_prompt(plan, pr, answers_text, base_branch, parent_diff=parent_diff),
                 handle.worktree_path,
@@ -496,7 +605,7 @@ class ForgeEngine:
                 job_timeout_sec=self.cfg.factory.job_timeout_sec,
                 context_limit_tokens=self.cfg.factory.context_limit_tokens,
                 env=handle.env,
-                transcript_path=pr_dir / "implement.jsonl",
+                transcript_path=impl_log,
                 max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
             )
             pr_cost += impl_hr.cost_usd
@@ -505,10 +614,13 @@ class ForgeEngine:
                 err_msg = f"Implement failed ({impl_hr.failure_kind}): {impl_hr.failure_message}"
                 self.store.upsert_pr(ticket_id, pr.id, status="BLOCKED", stage="implement", error=err_msg, last_verdict="IMPLEMENT_FAILED")
                 self._log(ticket_id, "implement", "error", err_msg, pr_id=pr.id, cost_usd=impl_hr.cost_usd)
+                self._say(pr.id, f"BLOCKED during implement: {err_msg} (details: {impl_log})")
                 return {"ok": False, "pr_id": pr.id, "status": "BLOCKED", "error": err_msg}
+            self._say(pr.id, f"Implemented (${impl_hr.cost_usd:.2f})")
 
             # 2. Deterministic autofix -> lint -> test -> Verigate -> bounded repair loop
             max_repairs = max(0, self.cfg.factory.max_repair_passes)
+            total_passes = max_repairs + 1
             final_verdict = "UNKNOWN"
             final_blockers: List[str] = []
             final_majors: List[Dict[str, Any]] = []
@@ -516,7 +628,8 @@ class ForgeEngine:
             repairs_used = 0
             passed_all = False
 
-            for pass_idx in range(1, max_repairs + 2):
+            for pass_idx in range(1, total_passes + 1):
+                self._say(pr.id, f"Pass {pass_idx}/{total_passes}: running autofix -> lint -> tests...")
                 # Stripe #4: mechanical autofix before spending LLM turns on style/formatting
                 self.store.upsert_pr(ticket_id, pr.id, stage="autofix")
                 if repo_cfg.autofix_cmd.strip():
@@ -530,11 +643,19 @@ class ForgeEngine:
                 if repo_cfg.lint_cmd.strip():
                     self.store.upsert_pr(ticket_id, pr.id, stage="lint")
                     lint_rc, lint_out, _ = run_repo_hook(repo_cfg.lint_cmd, handle, timeout=300)
+                    if lint_rc != 0:
+                        lint_log = pr_dir / f"lint-pass-{pass_idx}.log"
+                        lint_log.write_text(lint_out + "\n", encoding="utf-8")
+                        self._say(pr.id, f"Pass {pass_idx}/{total_passes}: lint failed (exit {lint_rc}) (details: {lint_log})")
 
                 test_rc, test_out = 0, ""
                 if repo_cfg.test_cmd.strip():
                     self.store.upsert_pr(ticket_id, pr.id, stage="test")
                     test_rc, test_out, _ = run_repo_hook(repo_cfg.test_cmd, handle, timeout=600)
+                    if test_rc != 0:
+                        test_log = pr_dir / f"test-pass-{pass_idx}.log"
+                        test_log.write_text(test_out + "\n", encoding="utf-8")
+                        self._say(pr.id, f"Pass {pass_idx}/{total_passes}: tests failed (exit {test_rc}) (details: {test_log})")
 
                 code_blockers: List[str] = []
                 if lint_rc != 0:
@@ -549,10 +670,14 @@ class ForgeEngine:
                     "code_blockers": [],
                     "majors": [],
                     "report_markdown": "",
+                    "redacted_holdout_output": "",
+                    "catch_findings": "",
+                    "pass_report_path": "",
                     "cost_usd": 0.0,
                 }
                 if verigate_bin and lint_rc == 0 and test_rc == 0:
                     self.store.upsert_pr(ticket_id, pr.id, stage="verigate")
+                    self._log(ticket_id, "verigate", "info", f"Starting verify pass {pass_idx}/{total_passes}", pr_id=pr.id)
                     rem_cost = max(0.0, self.cfg.factory.max_cost_per_pr_usd - pr_cost)
                     ver_res = run_verigate_pass(
                         handle.worktree_path,
@@ -565,13 +690,22 @@ class ForgeEngine:
                         env=handle.env,
                         pr_dir=pr_dir,
                         pass_num=pass_idx,
-                        max_passes=max_repairs + 1,
+                        max_passes=total_passes,
                         has_seal=has_seal,
                         remaining_cost_usd=rem_cost,
+                        progress=lambda m, _pid=pr.id, _pi=pass_idx, _tp=total_passes: self._say(_pid, f"Pass {_pi}/{_tp}: {m}"),
                     )
-                    pr_cost += float(ver_res.get("cost_usd") or 0.0)
-                    self.store.add_cost(ticket_id, pr.id, float(ver_res.get("cost_usd") or 0.0))
+                    v_cost = float(ver_res.get("cost_usd") or 0.0)
+                    pr_cost += v_cost
+                    self.store.add_cost(ticket_id, pr.id, v_cost)
                     code_blockers.extend(ver_res.get("code_blockers") or [])
+                    pass_rpt = str(ver_res.get("pass_report_path") or pr_dir)
+                    self._say(
+                        pr.id,
+                        f"Pass {pass_idx}/{total_passes}: {ver_res.get('verdict')} — "
+                        f"{len(code_blockers)} blocker(s), {len(ver_res.get('majors') or [])} Major(s) "
+                        f"(${v_cost:.2f}, details: {pass_rpt})",
+                    )
 
                 final_verdict = str(ver_res.get("verdict") or "UNKNOWN")
                 final_blockers = code_blockers
@@ -586,17 +720,23 @@ class ForgeEngine:
                 vrr_dec = str((ver_res.get("vrr_stop") or {}).get("decision") or "")
                 if pass_idx > max_repairs:
                     self._log(ticket_id, "verify", "warn", f"{pr.id} hit max_repair_passes ({max_repairs})", pr_id=pr.id)
+                    self._say(pr.id, f"Hit max_repair_passes ({max_repairs}) — stopping (details: {pr_dir})")
                     break
                 if vrr_dec in ("STOP_STALLED", "STOP_REGRESSING", "STOP_CAP"):
                     self._log(ticket_id, "verify", "warn", f"{pr.id} halted by VRR-Stop: {vrr_dec}", pr_id=pr.id)
+                    self._say(pr.id, f"Halted by VRR-Stop: {vrr_dec} (details: {pr_dir})")
                     break
                 if self.cfg.factory.max_cost_per_pr_usd > 0 and pr_cost >= self.cfg.factory.max_cost_per_pr_usd:
                     self._log(ticket_id, "verify", "warn", f"{pr.id} hit cost cap (${pr_cost:.2f})", pr_id=pr.id)
+                    self._say(pr.id, f"Hit cost cap (${pr_cost:.2f}) — stopping (details: {pr_dir})")
                     break
 
                 # Bounded repair turn
                 repairs_used += 1
+                repair_log = pr_dir / f"repair-{repairs_used}.jsonl"
                 self.store.upsert_pr(ticket_id, pr.id, stage=f"repair-{repairs_used}", repair_pass=repairs_used)
+                self._log(ticket_id, "repair", "info", f"Starting repair {repairs_used}/{max_repairs}", pr_id=pr.id)
+                self._say(pr.id, f"Repair {repairs_used}/{max_repairs}: fixing {len(code_blockers)} blocker(s)... (details: {repair_log})")
                 rep_hr = run_claude_headless(
                     build_repair_prompt(
                         plan,
@@ -607,6 +747,8 @@ class ForgeEngine:
                         lint_output=lint_out if lint_rc != 0 else "",
                         test_output=test_out if test_rc != 0 else "",
                         verigate_summary=final_md,
+                        redacted_holdout_output=str(ver_res.get("redacted_holdout_output") or ""),
+                        catch_findings=str(ver_res.get("catch_findings") or ""),
                     ),
                     handle.worktree_path,
                     claude_bin=claude_bin,
@@ -619,14 +761,16 @@ class ForgeEngine:
                     job_timeout_sec=self.cfg.factory.job_timeout_sec,
                     context_limit_tokens=self.cfg.factory.context_limit_tokens,
                     env=handle.env,
-                    transcript_path=pr_dir / f"repair-{repairs_used}.jsonl",
+                    transcript_path=repair_log,
                     max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
                 )
                 pr_cost += rep_hr.cost_usd
                 self.store.add_cost(ticket_id, pr.id, rep_hr.cost_usd)
                 if not rep_hr.ok:
                     final_blockers.append(f"Repair failed ({rep_hr.failure_kind}): {rep_hr.failure_message}")
+                    self._say(pr.id, f"Repair {repairs_used}/{max_repairs} failed: {rep_hr.failure_kind} (details: {repair_log})")
                     break
+                self._say(pr.id, f"Repair {repairs_used}/{max_repairs} done (${rep_hr.cost_usd:.2f})")
 
             # 3. Deterministic commit, push & Draft PR creation
             commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
@@ -685,6 +829,12 @@ class ForgeEngine:
                 "info" if pr_status == "DRAFT_OPEN" else "warn",
                 f"{pr.id} -> {pr_status} ({final_verdict}, push={push_msg}, cost=${pr_cost:.2f})",
                 pr_id=pr.id,
+            )
+            pr_ref = f"PR #{pr_res['pr_number']}" if pr_res.get("pr_number") else branch_name
+            tail = f" (details: {pr_dir})" if pr_status == "BLOCKED" else ""
+            self._say(
+                pr.id,
+                f"Delivered {pr_status} ({pr_ref}, {final_verdict}, ${pr_cost:.2f}, {repairs_used} repair(s)){tail}",
             )
             return {"ok": pr_status == "DRAFT_OPEN", "pr_id": pr.id, "status": pr_status, "verdict": final_verdict}
         except SandboxError as exc:

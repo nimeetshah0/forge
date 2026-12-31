@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 
 def _utc_now() -> str:
@@ -276,6 +276,26 @@ class ForgeStore:
                     (ticket_id,),
                 ).fetchall()
                 return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def prune_pending_prs(self, ticket_id: str, keep_pr_ids: Sequence[str]) -> None:
+        keep = [str(p) for p in keep_pr_ids]
+        with self._lock:
+            conn = self._connect()
+            try:
+                if keep:
+                    placeholders = ", ".join("?" for _ in keep)
+                    conn.execute(
+                        f"DELETE FROM prs WHERE ticket_id = ? AND status = 'PENDING' AND pr_id NOT IN ({placeholders})",
+                        [ticket_id, *keep],
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM prs WHERE ticket_id = ? AND status = 'PENDING'",
+                        (ticket_id,),
+                    )
+                conn.commit()
             finally:
                 conn.close()
 

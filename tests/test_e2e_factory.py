@@ -243,7 +243,8 @@ teardown_cmd = "echo frontend-slot-{{slot}} >> {teardown_log}"
 
             cfg = load_config(cfg_path)
             store = ForgeStore(cfg.resolved_state_dir)
-            eng = ForgeEngine(cfg, store)
+            progress_lines: list = []
+            eng = ForgeEngine(cfg, store, progress_fn=progress_lines.append)
 
             # 1. Run -> pauses at PAUSED_APPROVAL
             r_plan = eng.run_ticket("TICKET-420")
@@ -253,10 +254,21 @@ teardown_cmd = "echo frontend-slot-{{slot}} >> {teardown_log}"
             self.assertTrue(tracker_log.is_file())
 
             # 2. Approve -> runs pr-1 & pr-3 in parallel, then stacks pr-2 onto pr-1 (with repair pass!)
-            r_exec = eng.approve_ticket("TICKET-420", answers="1. Only active+paused count.", skip_seal=True)
+            r_exec = eng.approve_ticket(
+                "TICKET-420",
+                answers="1. Only active+paused count.",
+                skip_seal=True,
+                no_reconcile=True,
+            )
             self.assertTrue(r_exec["ok"], r_exec)
             self.assertEqual(r_exec["status"], "COMPLETED")
             self.assertEqual(store.list_slots(), [])  # zero leaked slots!
+            joined_progress = "\n".join(progress_lines)
+            self.assertIn("plan.jsonl", joined_progress)
+            self.assertIn("implement.jsonl", joined_progress)
+            self.assertIn("repair-1.jsonl", joined_progress)
+            if VERIGATE_BIN.is_file():
+                self.assertIn("verigate-pass-1.md", joined_progress)
             self.assertTrue(teardown_log.is_file())
             self.assertEqual(len(teardown_log.read_text().splitlines()), 3)
             # 1 autofix each for pr-1 & pr-3, plus 2 for pr-2 (initial pass + post-repair pass)
@@ -330,6 +342,240 @@ teardown_cmd = "echo frontend-slot-{{slot}} >> {teardown_log}"
             self.assertEqual(len(res["cleaned"]), 1)
             self.assertEqual(store.list_slots(), [])
             self.assertFalse(fake_wt.exists())
+
+    def test_reconcile_plan_and_fail_fast_redacted_holdout_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            repo = root / "app"
+            bare = root / "app.git"
+            events_log = root / "events.jsonl"
+            repair_prompt_log = root / "repair_prompt.txt"
+            _git(root, "init", "--bare", str(bare))
+            repo.mkdir(parents=True)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Forge Test")
+            (repo / "service.py").write_text("def fetch():\n    return None\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "initial")
+            _git(repo, "remote", "add", "origin", str(bare))
+            _git(repo, "push", "-u", "origin", "main")
+            _git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+
+            tracker_bin = _write_exec(
+                root / "tracker_cli",
+                """
+import json, sys
+if sys.argv[1] == "view":
+    print(json.dumps({"id": sys.argv[2], "title": "Latest note", "body": "Return latest note."}))
+""",
+            )
+            gh_bin = _write_exec(
+                root / "gh_cli",
+                """
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["pr", "list"]:
+    print("[]")
+elif args[:2] == ["pr", "create"]:
+    print("https://example.test/pr/201")
+""",
+            )
+            # Fake verigate: pass 1 fails holdouts (triggers fail-fast!), pass 2 passes holdouts
+            verigate_bin = _write_exec(
+                root / "fake_verigate",
+                f"""
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+ev = Path({str(events_log)!r})
+def rec(name):
+    with ev.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"tool": "verigate", "name": name}}) + "\\n")
+
+state_file = Path({str(root / 'v_pass.txt')!r})
+if args[:2] == ["acceptance", "audit-diff"]:
+    print(json.dumps({{"ok": True, "violations": []}}))
+elif args[:2] == ["acceptance", "run"]:
+    rec("acceptance_run")
+    n = int(state_file.read_text()) + 1 if state_file.exists() else 1
+    state_file.write_text(str(n))
+    if n == 1:
+        print(json.dumps({{
+            "ok": False,
+            "status": "HOLDOUT_FAILED",
+            "reason": "Holdout suite failed all 3 trial(s).",
+            "trialsPassed": 0,
+            "trialsTotal": 3,
+            "trials": [{{"trial": 1, "ok": False, "output": "FAIL org-latest-note-model > returns camelCase DTO"}}],
+        }}))
+        sys.exit(1)
+    else:
+        print(json.dumps({{"ok": True, "status": "PASS", "trialsPassed": 3, "trialsTotal": 3, "trials": []}}))
+elif args[:2] == ["skeptic", "brief"]:
+    rec("skeptic_brief")
+    brief = Path({str(root / 'skeptic_brief.md')!r})
+    brief.write_text("# brief\\n", encoding="utf-8")
+    print(json.dumps({{"path": str(brief)}}))
+elif args[:2] == ["skeptic", "verify"]:
+    rec("skeptic_verify")
+    print(json.dumps({{"accepted": []}}))
+elif args[:1] == ["catch"]:
+    rec("catch")
+    print(json.dumps({{"confirmedBugs": [], "droppedCandidates": [{{"id": "C1", "targetFile": "service.py", "summary": "handles blank value", "failedOnPr": True}}]}}))
+elif args[:1] == ["report"]:
+    n = int(state_file.read_text()) if state_file.exists() else 1
+    if "--markdown" in args:
+        print("Verigate report markdown")
+    elif n == 1:
+        print(json.dumps({{
+            "ok": False,
+            "verdict": "VERIGATE BLOCKED",
+            "codeBlockers": ["Holdout suite failed all 3 trial(s)."],
+            "vrrStop": {{"decision": "CONTINUE_REPAIR"}},
+        }}))
+        sys.exit(1)
+    else:
+        print(json.dumps({{
+            "ok": True,
+            "verdict": "VERIGATE PASS",
+            "codeBlockers": [],
+            "vrrStop": {{"decision": "STOP_PASS"}},
+        }}))
+""",
+            )
+            claude_bin = _write_exec(
+                root / "fake_claude",
+                f"""
+import json, sys
+from pathlib import Path
+
+prompt = sys.stdin.read()
+ev = Path({str(events_log)!r})
+def rec(name):
+    with ev.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"tool": "claude", "name": name}}) + "\\n")
+
+def emit(text, cost=0.10):
+    print(json.dumps({{"type": "result", "result": text, "total_cost_usd": cost, "num_turns": 1}}), flush=True)
+
+if "planning a multi-PR implementation" in prompt:
+    plan = {{
+        "ticket_id": "TICKET-900",
+        "title": "Latest note",
+        "summary": "Initial 1-PR draft.",
+        "prs": [
+            {{"id": "pr-1", "repo": "app", "title": "Draft API", "summary": "raw fetch", "depends_on": [], "scope_tag": "pr-1", "target_files": ["service.py"], "acceptance_criteria": ["fetch works"]}},
+        ],
+        "questions": ["Batch endpoint?"],
+        "design_markdown": "# Draft",
+    }}
+    emit("```json\\n" + json.dumps(plan) + "\\n```")
+elif "reconciling an existing" in prompt:
+    rec("reconcile")
+    plan = {{
+        "ticket_id": "TICKET-900",
+        "title": "Latest note",
+        "summary": "Reconciled 2-PR plan.",
+        "prs": [
+            {{"id": "pr-1", "repo": "app", "title": "DTO + batch API", "summary": "camelCase DTO + batch presence", "depends_on": [], "scope_tag": "pr-1", "target_files": ["service.py"], "acceptance_criteria": ["returns camelCase DTO"]}},
+            {{"id": "pr-2", "repo": "app", "title": "UI tab", "summary": "New tab", "depends_on": ["pr-1"], "scope_tag": "pr-2", "target_files": ["ui.py"], "acceptance_criteria": ["shows icon only when present"]}},
+        ],
+        "questions": [],
+        "design_markdown": "# Reconciled",
+    }}
+    emit("```json\\n" + json.dumps(plan) + "\\n```")
+elif "verigate-eval-author" in prompt:
+    rec("seal")
+    emit("SEALED")
+elif "implementing **pr-1**" in prompt:
+    (Path.cwd() / "service.py").write_text("def fetch():\\n    return {{'Id': '1'}}\\n", encoding="utf-8")
+    emit("impl pr-1")
+elif "implementing **pr-2**" in prompt:
+    (Path.cwd() / "ui.py").write_text("def render():\\n    return 'tab'\\n", encoding="utf-8")
+    emit("impl pr-2")
+elif "Repair Pass 1" in prompt:
+    rec("repair-1")
+    Path({str(repair_prompt_log)!r}).write_text(prompt, encoding="utf-8")
+    (Path.cwd() / "service.py").write_text("def fetch():\\n    return {{'id': '1'}}\\n", encoding="utf-8")
+    emit("fixed DTO")
+elif "verigate-skeptic" in prompt:
+    rec("skeptic")
+    emit("NO FINDINGS")
+elif "catching JiTTests" in prompt:
+    rec("catch_writer")
+    emit(json.dumps({{"candidates": [{{"id": "C1", "target_file": "service.py", "is_new_code": True, "summary": "blank", "code": "assert True"}}]}}))
+else:
+    emit("OK")
+""",
+            )
+            cfg_path = root / "forge.toml"
+            cfg_path.write_text(
+                f"""
+[factory]
+max_parallel_slots = 1
+max_cost_per_pr_usd = 5.0
+max_repair_passes = 2
+state_dir = "{state_dir}"
+claude_bin = "{claude_bin}"
+gh_bin = "{gh_bin}"
+verigate_bin = "{verigate_bin}"
+
+[tracker]
+fetch_cmd = "{tracker_bin} view {{ticket_id}}"
+
+[repos.app]
+path = "{repo}"
+base_branch = "main"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            store = ForgeStore(cfg.resolved_state_dir)
+            progress: list = []
+            eng = ForgeEngine(cfg, store, progress_fn=progress.append)
+
+            r_plan = eng.run_ticket("TICKET-900")
+            self.assertTrue(r_plan["ok"])
+            self.assertEqual(r_plan["prCount"], 1)
+
+            # Seed fake seal status file so approve_ticket sees has_seal=True for pr-1
+            rdir = store.run_dir("TICKET-900")
+            r_exec = eng.approve_ticket("TICKET-900", answers="Add batch endpoint and split into 2 PRs", skip_seal=True)
+            # Re-verify reconciled plan.json and SQLite rows
+            saved_plan = json.loads((rdir / "plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(saved_plan["prs"]), 2)
+            self.assertEqual([r["pr_id"] for r in store.list_prs("TICKET-900")], ["pr-1", "pr-2"])
+            self.assertEqual(store.get_pr("TICKET-900", "pr-1")["title"], "DTO + batch API")
+
+            # Now test fail-fast + redacted holdout output directly with has_seal=True
+            events_log.write_text("", encoding="utf-8")
+            (root / "v_pass.txt").unlink(missing_ok=True)
+            store.upsert_pr("TICKET-900", "pr-1", status="PENDING", stage="planned", repair_pass=0)
+            store.upsert_pr("TICKET-900", "pr-2", status="PENDING", stage="planned", repair_pass=0)
+            from forge.planner import TicketPlan as _TP
+            rec_plan = _TP.from_dict(saved_plan)
+            res = eng._execute_dag("TICKET-900", rec_plan, "Add batch endpoint", {"app": True})
+            self.assertTrue(res["ok"], res)
+
+            ev_names = [json.loads(line)["name"] for line in events_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            # Order check: first acceptance_run -> repair-1 (NO skeptic/catch_writer before repair-1!) -> second acceptance_run -> skeptic -> catch_writer
+            first_repair_idx = ev_names.index("repair-1")
+            self.assertNotIn("skeptic", ev_names[:first_repair_idx])
+            self.assertNotIn("catch_writer", ev_names[:first_repair_idx])
+            self.assertIn("skeptic", ev_names[first_repair_idx:])
+            self.assertIn("catch_writer", ev_names[first_repair_idx:])
+
+            # Redacted holdout failure title reached repair-1 prompt
+            rep_txt = repair_prompt_log.read_text(encoding="utf-8")
+            self.assertIn("FAIL org-latest-note-model > returns camelCase DTO", rep_txt)
+
+            # Pass report markdown files persisted on disk
+            self.assertTrue((rdir / "pr-1" / "verigate-pass-1.md").is_file())
+            self.assertTrue((rdir / "pr-1" / "verigate-pass-2.md").is_file())
+            self.assertIn("skipping skeptic/catch until holdouts pass", "\n".join(progress))
 
 
 if __name__ == "__main__":

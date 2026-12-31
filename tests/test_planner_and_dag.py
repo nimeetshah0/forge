@@ -6,7 +6,17 @@ import unittest
 from pathlib import Path
 
 from forge.config import RepoConfig
-from forge.planner import PlanPR, TicketPlan, ready_prs, resolve_base_branch, validate_plan
+from forge.planner import (
+    PlanPR,
+    TicketPlan,
+    build_eval_author_prompt,
+    build_reconcile_plan_prompt,
+    build_repair_prompt,
+    build_skeptic_prompt,
+    ready_prs,
+    resolve_base_branch,
+    validate_plan,
+)
 
 
 class TestPlannerAndDAG(unittest.TestCase):
@@ -70,6 +80,38 @@ class TestPlannerAndDAG(unittest.TestCase):
             ],
         )
         self.assertTrue(any("multiple same-repo parents" in e.lower() for e in validate_plan(two_parents, self.repos)))
+
+    def test_v012_prompt_builders(self) -> None:
+        plan = TicketPlan(
+            ticket_id="T-99",
+            title="Notes preview",
+            summary="Draft summary",
+            prs=[PlanPR(id="pr-1", repo="backend", title="API", acceptance_criteria=["returns DTO"])],
+        )
+        rec = build_reconcile_plan_prompt(plan, "Add batch endpoint and split into 2 PRs", self.repos)
+        self.assertIn("T-99", rec)
+        self.assertIn("Add batch endpoint and split into 2 PRs", rec)
+        self.assertIn("camelCase DTOs", rec)
+
+        sk = build_skeptic_prompt("/tmp/brief.md")
+        self.assertIn("Use the Read tool (never Bash/cat)", sk)
+
+        ea = build_eval_author_prompt("/tmp/brief.md", "/tmp/sealed", "backend", plan.prs, "main", verigate_bin="/opt/bin/verigate")
+        self.assertIn("/opt/bin/verigate acceptance seal", ea)
+
+        rp = build_repair_prompt(
+            plan,
+            plan.prs[0],
+            pass_num=1,
+            max_passes=2,
+            code_blockers=["holdouts failed"],
+            redacted_holdout_output="FAIL model > returns camelCase DTO",
+            catch_findings="- **[UNVERIFIED_PR_FAILURE] C1** `src/api.py` — blank fallback",
+        )
+        self.assertIn("Redacted Holdout Failure Output", rp)
+        self.assertIn("FAIL model > returns camelCase DTO", rp)
+        self.assertIn("Catch Findings & Unverified PR Failures", rp)
+        self.assertIn("UNVERIFIED_PR_FAILURE", rp)
 
 
 if __name__ == "__main__":
