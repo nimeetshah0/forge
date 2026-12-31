@@ -34,7 +34,7 @@ See [examples/forge.toml](examples/forge.toml) for a multi-repo Elixir/Phoenix +
 | `forge doctor` | Check local binaries (`git`, `gh`, `claude`, `verigate`) and config |
 | `forge run <ticket-id>` | Intake ticket, draft PR DAG + status/enum edge-case questions, pause at `PAUSED_APPROVAL` |
 | `forge approve <ticket-id>` | Save answers, seal scoped Verigate holdouts, run PR DAG in parallel, open Draft PRs |
-| `forge resume <ticket-id>` | Re-queue blocked/failed PRs and continue from SQLite checkpoint |
+| `forge resume <ticket-id>` | Re-queue blocked/failed PRs (delivery-only fast path if already verified) and continue from SQLite checkpoint |
 | `forge sync <ticket-id>` | Detect merged parents, rebase stacked child branches, re-target PR bases, rebase seals |
 | `forge status [ticket-id]` | Show run/PR status, cost, verdicts, and active slots |
 | `forge logs <ticket-id>` | Show event log timeline |

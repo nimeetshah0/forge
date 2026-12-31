@@ -46,6 +46,8 @@ class FactorySettings:
     allowed_tools: List[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_TOOLS))
     local_only: bool = False
     state_dir: Optional[str] = None
+    gh_user: Optional[str] = None
+    gh_hostname: Optional[str] = None
 
 
 @dataclass
@@ -69,6 +71,8 @@ class RepoConfig:
     teardown_cmd: str = ""
     strip_env: List[str] = field(default_factory=lambda: list(DEFAULT_STRIP_ENV))
     mcp_config: Optional[str] = None
+    gh_user: Optional[str] = None
+    gh_hostname: Optional[str] = None
 
 
 @dataclass
@@ -345,6 +349,8 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         allowed_tools=_coerce_str_list(f_raw.get("allowed_tools"), DEFAULT_ALLOWED_TOOLS),
         local_only=bool(f_raw.get("local_only", False)),
         state_dir=str(f_raw["state_dir"]) if f_raw.get("state_dir") else None,
+        gh_user=str(f_raw["gh_user"]).strip() if f_raw.get("gh_user") and str(f_raw["gh_user"]).strip() else None,
+        gh_hostname=str(f_raw["gh_hostname"]).strip() if f_raw.get("gh_hostname") and str(f_raw["gh_hostname"]).strip() else None,
     )
 
     t_raw = data.get("tracker") if isinstance(data.get("tracker"), dict) else {}
@@ -368,6 +374,16 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         else:
             repo_p = repo_p.resolve()
         mcp_cfg = str(rinfo["mcp_config"]) if rinfo.get("mcp_config") else factory.mcp_config
+        repo_gh_user = (
+            str(rinfo["gh_user"]).strip()
+            if rinfo.get("gh_user") and str(rinfo["gh_user"]).strip()
+            else factory.gh_user
+        )
+        repo_gh_host = (
+            str(rinfo["gh_hostname"]).strip()
+            if rinfo.get("gh_hostname") and str(rinfo["gh_hostname"]).strip()
+            else factory.gh_hostname
+        )
         repos[str(rname)] = RepoConfig(
             name=str(rname),
             path=repo_p,
@@ -379,6 +395,8 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
             teardown_cmd=str(rinfo.get("teardown_cmd") or ""),
             strip_env=_coerce_str_list(rinfo.get("strip_env"), DEFAULT_STRIP_ENV),
             mcp_config=mcp_cfg,
+            gh_user=repo_gh_user,
+            gh_hostname=repo_gh_host,
         )
 
     return ForgeConfig(config_path=cfg_path, factory=factory, tracker=tracker, repos=repos)

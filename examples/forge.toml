@@ -27,6 +27,8 @@ hydrate_cmd = ""
 [repos.backend]
 path = "../my-backend"
 base_branch = "main"
+# Optional GitHub CLI account to switch to before remote git/gh ops (also allowed in [factory])
+# gh_user = "work-github-user"
 # {slot} is 1..max_parallel_slots so parallel worktrees never collide
 setup_cmd    = "cp -cRp {main_repo}/_build {worktree}/_build && ln -s {main_repo}/deps {worktree}/deps && MIX_ENV=test PGDATABASE=app_test_{slot} mix ecto.create --quiet && MIX_ENV=test PGDATABASE=app_test_{slot} mix ecto.migrate --quiet"
 autofix_cmd  = "mix format --check-formatted || mix format"

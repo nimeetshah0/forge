@@ -124,6 +124,33 @@ class TestConfigAndStore(unittest.TestCase):
             cfg = load_config(cfg_p)
             self.assertEqual(cfg.factory.context_limit_tokens, 0)
 
+    def test_gh_user_inheritance_and_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "forge.toml"
+            cfg_p.write_text(
+                """
+[factory]
+gh_user = "default-work-user"
+gh_hostname = "github.com"
+
+[repos.api]
+path = "./api"
+
+[repos.web]
+path = "./web"
+gh_user = "custom-web-user"
+gh_hostname = "ghe.example.com"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_p)
+            self.assertEqual(cfg.factory.gh_user, "default-work-user")
+            self.assertEqual(cfg.factory.gh_hostname, "github.com")
+            self.assertEqual(cfg.repos["api"].gh_user, "default-work-user")
+            self.assertEqual(cfg.repos["api"].gh_hostname, "github.com")
+            self.assertEqual(cfg.repos["web"].gh_user, "custom-web-user")
+            self.assertEqual(cfg.repos["web"].gh_hostname, "ghe.example.com")
+
 
 if __name__ == "__main__":
     unittest.main()

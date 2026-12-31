@@ -42,6 +42,8 @@ hydrate_cmd = ""
 [repos.app]
 path = "."
 base_branch = "main"
+# Optional GitHub CLI account to switch to before remote git/gh ops
+# gh_user = "work-github-user"
 # {slot} is 1..N so parallel worktrees never collide on test DBs or build caches
 setup_cmd = ""
 autofix_cmd = ""

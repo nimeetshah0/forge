@@ -577,6 +577,213 @@ base_branch = "main"
             self.assertTrue((rdir / "pr-1" / "verigate-pass-2.md").is_file())
             self.assertIn("skipping skeptic/catch until holdouts pass", "\n".join(progress))
 
+    def test_gh_auth_switch_and_delivery_only_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            repo = root / "app"
+            bare = root / "app.git"
+            events_log = root / "events.jsonl"
+            gh_log = root / "gh_calls.jsonl"
+            fail_auth_flag = root / "fail_auth.flag"
+            fail_auth_flag.write_text("1", encoding="utf-8")
+
+            _git(root, "init", "--bare", str(bare))
+            repo.mkdir(parents=True)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Forge Test")
+            (repo / "app.py").write_text("def ok():\n    return 0\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "initial")
+            _git(repo, "remote", "add", "origin", str(bare))
+            _git(repo, "push", "-u", "origin", "main")
+            _git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+
+            tracker_bin = _write_exec(
+                root / "tracker_cli",
+                """
+import json, sys
+if sys.argv[1] == "view":
+    print(json.dumps({"id": sys.argv[2], "title": "Auth retry", "body": "Two stacked PRs."}))
+""",
+            )
+            gh_bin = _write_exec(
+                root / "fake_gh",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+gh_log = Path({str(gh_log)!r})
+with gh_log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if args[:2] == ["auth", "switch"]:
+    if Path({str(fail_auth_flag)!r}).exists():
+        print("token expired", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+if args[:2] == ["pr", "list"]:
+    print("[]")
+elif args[:2] == ["pr", "create"]:
+    head = args[args.index("--head") + 1]
+    print("https://example.com/org/repo/pull/" + ("101" if "pr-1" in head else "102"))
+elif args[:2] == ["pr", "view"]:
+    head = args[2]
+    num = 101 if "pr-1" in head else 102
+    print(json.dumps({{"number": num, "url": f"https://example.com/org/repo/pull/{{num}}"}}))
+""",
+            )
+            verigate_bin = _write_exec(
+                root / "fake_verigate",
+                f"""
+import json, sys
+from pathlib import Path
+ev = Path({str(events_log)!r})
+with ev.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "verigate", "args": sys.argv[1:3]}}) + "\\n")
+args = sys.argv[1:]
+if args[:1] == ["triage"]:
+    print(json.dumps({{"goldfishRoster": []}}))
+elif args[:2] == ["acceptance", "audit-diff"]:
+    print(json.dumps({{"ok": True, "findings": []}}))
+elif args[:1] == ["report"]:
+    print(json.dumps({{"ok": True, "verdict": "VERIGATE PASS", "findings": [], "markdown": "# Report OK"}}))
+else:
+    print(json.dumps({{"ok": True}}))
+""",
+            )
+            claude_bin = _write_exec(
+                root / "fake_claude",
+                f"""
+import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+ev = Path({str(events_log)!r})
+def rec(name):
+    with ev.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"tool": "claude", "name": name}}) + "\\n")
+def emit(text, cost=0.10):
+    print(json.dumps({{"type": "result", "result": text, "total_cost_usd": cost, "num_turns": 1}}), flush=True)
+if "planning a multi-PR implementation" in prompt:
+    rec("plan")
+    plan = {{
+        "ticket_id": "TICKET-950",
+        "title": "Auth retry",
+        "summary": "Two stacked PRs.",
+        "prs": [
+            {{"id": "pr-1", "repo": "app", "title": "First", "summary": "first", "depends_on": [], "scope_tag": "pr-1", "target_files": ["app.py"], "acceptance_criteria": ["ok"]}},
+            {{"id": "pr-2", "repo": "app", "title": "Second", "summary": "second", "depends_on": ["pr-1"], "scope_tag": "pr-2", "target_files": ["app.py"], "acceptance_criteria": ["ok2"]}},
+        ],
+        "questions": [],
+        "design_markdown": "# Design",
+    }}
+    emit("```json\\n" + json.dumps(plan) + "\\n```")
+elif "reconciling an existing" in prompt:
+    rec("reconcile")
+    plan = {{
+        "ticket_id": "TICKET-950",
+        "title": "Auth retry",
+        "summary": "Reconciled.",
+        "prs": [
+            {{"id": "pr-1", "repo": "app", "title": "First updated", "summary": "first", "depends_on": [], "scope_tag": "pr-1", "target_files": ["app.py"], "acceptance_criteria": ["ok"]}},
+            {{"id": "pr-2", "repo": "app", "title": "Second", "summary": "second", "depends_on": ["pr-1"], "scope_tag": "pr-2", "target_files": ["app.py"], "acceptance_criteria": ["ok2"]}},
+        ],
+        "questions": [],
+        "design_markdown": "# Reconciled",
+    }}
+    emit("```json\\n" + json.dumps(plan) + "\\n```")
+elif "implementing **pr-1**" in prompt:
+    rec("impl-pr-1")
+    (Path.cwd() / "app.py").write_text("def ok():\\n    return 1\\n", encoding="utf-8")
+    emit("impl pr-1")
+elif "implementing **pr-2**" in prompt:
+    rec("impl-pr-2")
+    (Path.cwd() / "app.py").write_text("def ok():\\n    return 2\\n", encoding="utf-8")
+    emit("impl pr-2")
+elif "verigate-skeptic" in prompt:
+    rec("skeptic-pr")
+    emit("NO FINDINGS")
+elif "catching JiTTests" in prompt:
+    rec("catch-pr")
+    emit(json.dumps({{"candidates": []}}))
+else:
+    emit("OK")
+""",
+            )
+            cfg_path = root / "forge.toml"
+            cfg_path.write_text(
+                f"""
+[factory]
+max_parallel_slots = 1
+max_cost_per_pr_usd = 5.0
+max_repair_passes = 1
+state_dir = "{state_dir}"
+claude_bin = "{claude_bin}"
+gh_bin = "{gh_bin}"
+verigate_bin = "{verigate_bin}"
+
+[tracker]
+fetch_cmd = "{tracker_bin} view {{ticket_id}}"
+
+[repos.app]
+path = "{repo}"
+base_branch = "main"
+gh_user = "work-user"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            store = ForgeStore(cfg.resolved_state_dir)
+            eng = ForgeEngine(cfg, store)
+
+            r_plan = eng.run_ticket("TICKET-950")
+            self.assertTrue(r_plan["ok"])
+
+            # Attempt 1: pr-1 passes verification but fails gh auth switch -> BLOCKED, pr-2 stays PENDING
+            r1 = eng.approve_ticket("TICKET-950", skip_seal=True, no_reconcile=True)
+            self.assertFalse(r1["ok"])
+            pr1_row = store.get_pr("TICKET-950", "pr-1")
+            pr2_row = store.get_pr("TICKET-950", "pr-2")
+            self.assertEqual(pr1_row["status"], "BLOCKED")
+            self.assertEqual(pr1_row["last_verdict"], "VERIGATE PASS")
+            self.assertIn("gh auth switch", pr1_row["error"])
+            self.assertEqual(pr2_row["status"], "PENDING")
+
+            # Attempt 2: fix gh auth and resume -> pr-1 skips implement/verigate, pushes, opens PR, then pr-2 runs
+            fail_auth_flag.unlink()
+            events_log.write_text("", encoding="utf-8")
+            gh_log.write_text("", encoding="utf-8")
+
+            r2 = eng.resume_ticket("TICKET-950")
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(store.get_pr("TICKET-950", "pr-1")["status"], "DRAFT_OPEN")
+            self.assertEqual(store.get_pr("TICKET-950", "pr-2")["status"], "DRAFT_OPEN")
+            self.assertEqual(store.get_pr("TICKET-950", "pr-2")["base_branch"], "forge/ticket-950-pr-1")
+
+            ev_after = [json.loads(line) for line in events_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            claude_names = [e["name"] for e in ev_after if e["tool"] == "claude"]
+            self.assertNotIn("impl-pr-1", claude_names)
+            self.assertIn("impl-pr-2", claude_names)
+
+            gh_calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(gh_calls[0][:4], ["auth", "switch", "--user", "work-user"])
+            pr_create_idx = next(i for i, c in enumerate(gh_calls) if c[:2] == ["pr", "create"])
+            self.assertLess(0, pr_create_idx)
+
+            # Verify bare origin actually received both pushed branches
+            remote_heads = _git(bare, "branch", "--list")
+            self.assertIn("forge/ticket-950-pr-1", remote_heads)
+            self.assertIn("forge/ticket-950-pr-2", remote_heads)
+
+            # Also confirm approve_ticket reconciliation resets a previously BLOCKED PR back to PENDING
+            store.upsert_pr("TICKET-950", "pr-1", status="BLOCKED", stage="blocked", last_verdict="VERIGATE BLOCKED", error="old")
+            store.upsert_pr("TICKET-950", "pr-2", status="PENDING", stage="planned", error="")
+            fail_auth_flag.write_text("1", encoding="utf-8")
+            eng.approve_ticket("TICKET-950", answers="Update pr-1 title", skip_seal=True)
+            reconciled_pr1 = store.get_pr("TICKET-950", "pr-1")
+            self.assertEqual(reconciled_pr1["title"], "First updated")
+            self.assertEqual(reconciled_pr1["last_verdict"], "VERIGATE PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ from .config import (
     discover_verigate_bin,
 )
 from .git_ops import (
+    branch_exists,
     commit_all,
     create_or_update_draft_pr,
     diff_summary,
@@ -44,6 +45,62 @@ from .sandbox import SandboxError, SandboxHandle, SandboxManager, run_repo_hook
 from .store import ForgeStore, safe_slug
 from .tracker import TrackerAdapter
 from .verifier import rebase_repo_seal, run_verigate_pass, seal_repo_holdouts
+
+
+_DELIVERY_BLOCKER_PREFIXES = (
+    "git push failed:",
+    "gh auth switch",
+    "gh pr",
+)
+
+
+def _is_delivery_only_retry(pr_row: Dict[str, Any], repo_cfg: Optional[RepoConfig]) -> bool:
+    """Return True when a PR already passed verification and only failed git push / gh pr."""
+    if repo_cfg is None:
+        return False
+    if pr_row.get("status") not in ("BLOCKED", "FAILED"):
+        return False
+    if pr_row.get("stage") not in ("blocked", "deliver", "deliver_retry"):
+        return False
+    if pr_row.get("last_verdict") not in ("VERIGATE PASS", "SKIPPED_NO_VERIGATE"):
+        return False
+    try:
+        blockers = json.loads(pr_row.get("blockers_json") or "[]")
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(blockers, list):
+        return False
+    if blockers:
+        for b in blockers:
+            bs = str(b).strip()
+            if not bs.startswith(_DELIVERY_BLOCKER_PREFIXES):
+                return False
+    elif pr_row.get("pr_number") is not None:
+        return False
+    branch_name = str(pr_row.get("branch_name") or "").strip()
+    return bool(branch_name) and branch_exists(repo_cfg.path, branch_name)
+
+
+def _load_latest_verigate_md(pr_dir: Path) -> str:
+    if not pr_dir.is_dir():
+        return ""
+    best_num = -1
+    best_path: Optional[Path] = None
+    for p in pr_dir.glob("verigate-pass-*.md"):
+        suffix = p.stem.replace("verigate-pass-", "", 1)
+        try:
+            num = int(suffix)
+        except ValueError:
+            num = 0
+        if num >= best_num:
+            best_num = num
+            best_path = p
+    if best_path is None:
+        return ""
+    try:
+        return best_path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
 
 
 def _format_plan_markdown(plan: TicketPlan) -> str:
@@ -165,7 +222,7 @@ class ForgeEngine:
         self.store.upsert_run(ticket_id, plan_json=json.dumps(plan.to_dict()))
         for pr in plan.prs:
             existing = self.store.get_pr(ticket_id, pr.id)
-            if existing is None or (update_pending and existing.get("status") == "PENDING"):
+            if existing is None or (update_pending and existing.get("status") in ("PENDING", "BLOCKED", "FAILED")):
                 self.store.upsert_pr(
                     ticket_id,
                     pr.id,
@@ -178,6 +235,10 @@ class ForgeEngine:
                     branch_name=_branch_name_for(ticket_id, pr.id),
                     status="PENDING",
                     stage="planned",
+                    last_verdict=None,
+                    blockers=[],
+                    majors=[],
+                    error="",
                 )
         if update_pending:
             self.store.prune_pending_prs(ticket_id, [p.id for p in plan.prs])
@@ -474,7 +535,10 @@ class ForgeEngine:
             except json.JSONDecodeError:
                 seal_status = {}
         for pr_row in self.store.list_prs(ticket_id):
-            if pr_row["status"] in ("BLOCKED", "FAILED", "RUNNING"):
+            repo_cfg = self.cfg.repos.get(str(pr_row.get("repo_name") or ""))
+            if _is_delivery_only_retry(pr_row, repo_cfg):
+                self.store.upsert_pr(ticket_id, pr_row["pr_id"], status="PENDING", stage="deliver_retry", error="")
+            elif pr_row["status"] in ("BLOCKED", "FAILED", "RUNNING"):
                 self.store.upsert_pr(ticket_id, pr_row["pr_id"], status="PENDING", stage="queued", error="")
         self.store.upsert_run(ticket_id, status="RUNNING", error="")
         return self._execute_dag(ticket_id, plan, str(run_row.get("answers_text") or ""), seal_status)
@@ -502,7 +566,15 @@ class ForgeEngine:
                     if len(in_flight) >= max_workers:
                         break
                     base_branch = resolve_base_branch(pr, plan, self.cfg.repos, branch_map)
-                    self.store.upsert_pr(ticket_id, pr.id, status="RUNNING", stage="sandbox_up", base_branch=base_branch)
+                    existing_row = pr_rows.get(pr.id) or {}
+                    delivery_only = existing_row.get("stage") == "deliver_retry"
+                    self.store.upsert_pr(
+                        ticket_id,
+                        pr.id,
+                        status="RUNNING",
+                        stage="deliver" if delivery_only else "sandbox_up",
+                        base_branch=base_branch,
+                    )
                     fut = pool.submit(
                         self._execute_single_pr,
                         ticket_id,
@@ -511,6 +583,8 @@ class ForgeEngine:
                         base_branch,
                         answers_text,
                         bool(seal_status.get(pr.repo, False)),
+                        delivery_only,
+                        existing_row,
                     )
                     in_flight[fut] = pr.id
 
@@ -565,6 +639,8 @@ class ForgeEngine:
         base_branch: str,
         answers_text: str,
         has_seal: bool,
+        delivery_only: bool = False,
+        prior_row: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         repo_cfg = self.cfg.repos[pr.repo]
@@ -578,236 +654,273 @@ class ForgeEngine:
 
         handle: Optional[SandboxHandle] = None
         try:
-            handle = self.sandboxes.open_sandbox(ticket_id, pr.id, repo_cfg, branch_name, base_branch)
-            self._log(ticket_id, "sandbox_up", "info", f"Opened slot-{handle.slot_id} ({branch_name} off {base_branch})", pr_id=pr.id)
-            self._say(pr.id, f"Opening worktree {branch_name} off {base_branch} (slot-{handle.slot_id})")
+            if delivery_only:
+                final_verdict = str((prior_row or {}).get("last_verdict") or "VERIGATE PASS")
+                try:
+                    final_majors = list(json.loads((prior_row or {}).get("majors_json") or "[]"))
+                except json.JSONDecodeError:
+                    final_majors = []
+                repairs_used = int((prior_row or {}).get("repair_pass") or 0)
+                final_md = _load_latest_verigate_md(pr_dir)
+                final_blockers: List[str] = []
+                passed_all = True
+                self._log(
+                    ticket_id,
+                    "deliver",
+                    "info",
+                    f"Already verified ({final_verdict}); retrying push & Draft PR for {branch_name}",
+                    pr_id=pr.id,
+                )
+                self._say(pr.id, f"Already verified ({final_verdict}); retrying push & Draft PR for {branch_name}...")
+            else:
+                handle = self.sandboxes.open_sandbox(ticket_id, pr.id, repo_cfg, branch_name, base_branch)
+                self._log(ticket_id, "sandbox_up", "info", f"Opened slot-{handle.slot_id} ({branch_name} off {base_branch})", pr_id=pr.id)
+                self._say(pr.id, f"Opening worktree {branch_name} off {base_branch} (slot-{handle.slot_id})")
 
-            parent_diff = ""
-            if same_repo_parent(pr, plan) is not None:
-                parent_base = repo_cfg.base_branch
-                parent_diff = diff_summary(repo_cfg.path, parent_base, base_branch)
+                parent_diff = ""
+                if same_repo_parent(pr, plan) is not None:
+                    parent_base = repo_cfg.base_branch
+                    parent_diff = diff_summary(repo_cfg.path, parent_base, base_branch)
 
-            # 1. Implement node (agentic, bounded)
-            impl_log = pr_dir / "implement.jsonl"
-            self.store.upsert_pr(ticket_id, pr.id, stage="implement")
-            self._log(ticket_id, "implement", "info", f"Starting implementation for {pr.id}", pr_id=pr.id)
-            self._say(pr.id, f"Implementing... (details: {impl_log})")
-            impl_hr = run_claude_headless(
-                build_implement_prompt(plan, pr, answers_text, base_branch, parent_diff=parent_diff),
-                handle.worktree_path,
-                claude_bin=claude_bin,
-                model=self.cfg.factory.model,
-                allowed_tools=self.cfg.factory.allowed_tools,
-                mcp_config=repo_cfg.mcp_config,
-                max_turns=self.cfg.factory.max_turns,
-                max_cost_usd=self.cfg.factory.max_cost_per_pr_usd,
-                stall_timeout_sec=self.cfg.factory.stall_timeout_sec,
-                job_timeout_sec=self.cfg.factory.job_timeout_sec,
-                context_limit_tokens=self.cfg.factory.context_limit_tokens,
-                env=handle.env,
-                transcript_path=impl_log,
-                max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
-            )
-            pr_cost += impl_hr.cost_usd
-            self.store.add_cost(ticket_id, pr.id, impl_hr.cost_usd)
-            if not impl_hr.ok:
-                err_msg = f"Implement failed ({impl_hr.failure_kind}): {impl_hr.failure_message}"
-                self.store.upsert_pr(ticket_id, pr.id, status="BLOCKED", stage="implement", error=err_msg, last_verdict="IMPLEMENT_FAILED")
-                self._log(ticket_id, "implement", "error", err_msg, pr_id=pr.id, cost_usd=impl_hr.cost_usd)
-                self._say(pr.id, f"BLOCKED during implement: {err_msg} (details: {impl_log})")
-                return {"ok": False, "pr_id": pr.id, "status": "BLOCKED", "error": err_msg}
-            self._say(pr.id, f"Implemented (${impl_hr.cost_usd:.2f})")
-
-            # 2. Deterministic autofix -> lint -> test -> Verigate -> bounded repair loop
-            max_repairs = max(0, self.cfg.factory.max_repair_passes)
-            total_passes = max_repairs + 1
-            final_verdict = "UNKNOWN"
-            final_blockers: List[str] = []
-            final_majors: List[Dict[str, Any]] = []
-            final_md = ""
-            repairs_used = 0
-            passed_all = False
-
-            for pass_idx in range(1, total_passes + 1):
-                self._say(pr.id, f"Pass {pass_idx}/{total_passes}: running autofix -> lint -> tests...")
-                # Stripe #4: mechanical autofix before spending LLM turns on style/formatting
-                self.store.upsert_pr(ticket_id, pr.id, stage="autofix")
-                if repo_cfg.autofix_cmd.strip():
-                    run_repo_hook(repo_cfg.autofix_cmd, handle, timeout=180)
-
-                # Deterministic commit checkpoint so diff against base_branch reflects current work
-                commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
-
-                # Stripe #5: deterministic lint & test execution
-                lint_rc, lint_out = 0, ""
-                if repo_cfg.lint_cmd.strip():
-                    self.store.upsert_pr(ticket_id, pr.id, stage="lint")
-                    lint_rc, lint_out, _ = run_repo_hook(repo_cfg.lint_cmd, handle, timeout=300)
-                    if lint_rc != 0:
-                        lint_log = pr_dir / f"lint-pass-{pass_idx}.log"
-                        lint_log.write_text(lint_out + "\n", encoding="utf-8")
-                        self._say(pr.id, f"Pass {pass_idx}/{total_passes}: lint failed (exit {lint_rc}) (details: {lint_log})")
-
-                test_rc, test_out = 0, ""
-                if repo_cfg.test_cmd.strip():
-                    self.store.upsert_pr(ticket_id, pr.id, stage="test")
-                    test_rc, test_out, _ = run_repo_hook(repo_cfg.test_cmd, handle, timeout=600)
-                    if test_rc != 0:
-                        test_log = pr_dir / f"test-pass-{pass_idx}.log"
-                        test_log.write_text(test_out + "\n", encoding="utf-8")
-                        self._say(pr.id, f"Pass {pass_idx}/{total_passes}: tests failed (exit {test_rc}) (details: {test_log})")
-
-                code_blockers: List[str] = []
-                if lint_rc != 0:
-                    code_blockers.append(f"lint_cmd failed (exit {lint_rc})")
-                if test_rc != 0:
-                    code_blockers.append(f"test_cmd failed (exit {test_rc})")
-
-                ver_res: Dict[str, Any] = {
-                    "ok": True,
-                    "verdict": "SKIPPED_NO_VERIGATE",
-                    "vrr_stop": {"decision": "STOP_PASS"},
-                    "code_blockers": [],
-                    "majors": [],
-                    "report_markdown": "",
-                    "redacted_holdout_output": "",
-                    "catch_findings": "",
-                    "pass_report_path": "",
-                    "cost_usd": 0.0,
-                }
-                if verigate_bin and lint_rc == 0 and test_rc == 0:
-                    self.store.upsert_pr(ticket_id, pr.id, stage="verigate")
-                    self._log(ticket_id, "verigate", "info", f"Starting verify pass {pass_idx}/{total_passes}", pr_id=pr.id)
-                    rem_cost = max(0.0, self.cfg.factory.max_cost_per_pr_usd - pr_cost)
-                    ver_res = run_verigate_pass(
-                        handle.worktree_path,
-                        pr=pr,
-                        base_branch=base_branch,
-                        verigate_bin=verigate_bin,
-                        claude_bin=claude_bin,
-                        cfg=self.cfg,
-                        repo_cfg=repo_cfg,
-                        env=handle.env,
-                        pr_dir=pr_dir,
-                        pass_num=pass_idx,
-                        max_passes=total_passes,
-                        has_seal=has_seal,
-                        remaining_cost_usd=rem_cost,
-                        progress=lambda m, _pid=pr.id, _pi=pass_idx, _tp=total_passes: self._say(_pid, f"Pass {_pi}/{_tp}: {m}"),
-                    )
-                    v_cost = float(ver_res.get("cost_usd") or 0.0)
-                    pr_cost += v_cost
-                    self.store.add_cost(ticket_id, pr.id, v_cost)
-                    code_blockers.extend(ver_res.get("code_blockers") or [])
-                    pass_rpt = str(ver_res.get("pass_report_path") or pr_dir)
-                    self._say(
-                        pr.id,
-                        f"Pass {pass_idx}/{total_passes}: {ver_res.get('verdict')} — "
-                        f"{len(code_blockers)} blocker(s), {len(ver_res.get('majors') or [])} Major(s) "
-                        f"(${v_cost:.2f}, details: {pass_rpt})",
-                    )
-
-                final_verdict = str(ver_res.get("verdict") or "UNKNOWN")
-                final_blockers = code_blockers
-                final_majors = list(ver_res.get("majors") or [])
-                final_md = str(ver_res.get("report_markdown") or "")
-
-                if not code_blockers:
-                    passed_all = True
-                    break
-
-                # Enforce hard repair cap + VRR-Stop
-                vrr_dec = str((ver_res.get("vrr_stop") or {}).get("decision") or "")
-                if pass_idx > max_repairs:
-                    self._log(ticket_id, "verify", "warn", f"{pr.id} hit max_repair_passes ({max_repairs})", pr_id=pr.id)
-                    self._say(pr.id, f"Hit max_repair_passes ({max_repairs}) — stopping (details: {pr_dir})")
-                    break
-                if vrr_dec in ("STOP_STALLED", "STOP_REGRESSING", "STOP_CAP"):
-                    self._log(ticket_id, "verify", "warn", f"{pr.id} halted by VRR-Stop: {vrr_dec}", pr_id=pr.id)
-                    self._say(pr.id, f"Halted by VRR-Stop: {vrr_dec} (details: {pr_dir})")
-                    break
-                if self.cfg.factory.max_cost_per_pr_usd > 0 and pr_cost >= self.cfg.factory.max_cost_per_pr_usd:
-                    self._log(ticket_id, "verify", "warn", f"{pr.id} hit cost cap (${pr_cost:.2f})", pr_id=pr.id)
-                    self._say(pr.id, f"Hit cost cap (${pr_cost:.2f}) — stopping (details: {pr_dir})")
-                    break
-
-                # Bounded repair turn
-                repairs_used += 1
-                repair_log = pr_dir / f"repair-{repairs_used}.jsonl"
-                self.store.upsert_pr(ticket_id, pr.id, stage=f"repair-{repairs_used}", repair_pass=repairs_used)
-                self._log(ticket_id, "repair", "info", f"Starting repair {repairs_used}/{max_repairs}", pr_id=pr.id)
-                self._say(pr.id, f"Repair {repairs_used}/{max_repairs}: fixing {len(code_blockers)} blocker(s)... (details: {repair_log})")
-                rep_hr = run_claude_headless(
-                    build_repair_prompt(
-                        plan,
-                        pr,
-                        pass_num=repairs_used,
-                        max_passes=max_repairs,
-                        code_blockers=code_blockers,
-                        lint_output=lint_out if lint_rc != 0 else "",
-                        test_output=test_out if test_rc != 0 else "",
-                        verigate_summary=final_md,
-                        redacted_holdout_output=str(ver_res.get("redacted_holdout_output") or ""),
-                        catch_findings=str(ver_res.get("catch_findings") or ""),
-                    ),
+                # 1. Implement node (agentic, bounded)
+                impl_log = pr_dir / "implement.jsonl"
+                self.store.upsert_pr(ticket_id, pr.id, stage="implement")
+                self._log(ticket_id, "implement", "info", f"Starting implementation for {pr.id}", pr_id=pr.id)
+                self._say(pr.id, f"Implementing... (details: {impl_log})")
+                impl_hr = run_claude_headless(
+                    build_implement_prompt(plan, pr, answers_text, base_branch, parent_diff=parent_diff),
                     handle.worktree_path,
                     claude_bin=claude_bin,
                     model=self.cfg.factory.model,
                     allowed_tools=self.cfg.factory.allowed_tools,
                     mcp_config=repo_cfg.mcp_config,
-                    max_turns=min(self.cfg.factory.max_turns, 25),
-                    max_cost_usd=max(0.5, self.cfg.factory.max_cost_per_pr_usd - pr_cost),
+                    max_turns=self.cfg.factory.max_turns,
+                    max_cost_usd=self.cfg.factory.max_cost_per_pr_usd,
                     stall_timeout_sec=self.cfg.factory.stall_timeout_sec,
                     job_timeout_sec=self.cfg.factory.job_timeout_sec,
                     context_limit_tokens=self.cfg.factory.context_limit_tokens,
                     env=handle.env,
-                    transcript_path=repair_log,
+                    transcript_path=impl_log,
                     max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
                 )
-                pr_cost += rep_hr.cost_usd
-                self.store.add_cost(ticket_id, pr.id, rep_hr.cost_usd)
-                if not rep_hr.ok:
-                    final_blockers.append(f"Repair failed ({rep_hr.failure_kind}): {rep_hr.failure_message}")
-                    self._say(pr.id, f"Repair {repairs_used}/{max_repairs} failed: {rep_hr.failure_kind} (details: {repair_log})")
-                    break
-                self._say(pr.id, f"Repair {repairs_used}/{max_repairs} done (${rep_hr.cost_usd:.2f})")
+                pr_cost += impl_hr.cost_usd
+                self.store.add_cost(ticket_id, pr.id, impl_hr.cost_usd)
+                if not impl_hr.ok:
+                    err_msg = f"Implement failed ({impl_hr.failure_kind}): {impl_hr.failure_message}"
+                    self.store.upsert_pr(ticket_id, pr.id, status="BLOCKED", stage="implement", error=err_msg, last_verdict="IMPLEMENT_FAILED")
+                    self._log(ticket_id, "implement", "error", err_msg, pr_id=pr.id, cost_usd=impl_hr.cost_usd)
+                    self._say(pr.id, f"BLOCKED during implement: {err_msg} (details: {impl_log})")
+                    return {"ok": False, "pr_id": pr.id, "status": "BLOCKED", "error": err_msg}
+                self._say(pr.id, f"Implemented (${impl_hr.cost_usd:.2f})")
 
-            # 3. Deterministic commit, push & Draft PR creation
-            commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
+                # 2. Deterministic autofix -> lint -> test -> Verigate -> bounded repair loop
+                max_repairs = max(0, self.cfg.factory.max_repair_passes)
+                total_passes = max_repairs + 1
+                final_verdict = "UNKNOWN"
+                final_blockers = []
+                final_majors = []
+                final_md = ""
+                repairs_used = 0
+                passed_all = False
+
+                for pass_idx in range(1, total_passes + 1):
+                    self._say(pr.id, f"Pass {pass_idx}/{total_passes}: running autofix -> lint -> tests...")
+                    # Stripe #4: mechanical autofix before spending LLM turns on style/formatting
+                    self.store.upsert_pr(ticket_id, pr.id, stage="autofix")
+                    if repo_cfg.autofix_cmd.strip():
+                        run_repo_hook(repo_cfg.autofix_cmd, handle, timeout=180)
+
+                    # Deterministic commit checkpoint so diff against base_branch reflects current work
+                    commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
+
+                    # Stripe #5: deterministic lint & test execution
+                    lint_rc, lint_out = 0, ""
+                    if repo_cfg.lint_cmd.strip():
+                        self.store.upsert_pr(ticket_id, pr.id, stage="lint")
+                        lint_rc, lint_out, _ = run_repo_hook(repo_cfg.lint_cmd, handle, timeout=300)
+                        if lint_rc != 0:
+                            lint_log = pr_dir / f"lint-pass-{pass_idx}.log"
+                            lint_log.write_text(lint_out + "\n", encoding="utf-8")
+                            self._say(pr.id, f"Pass {pass_idx}/{total_passes}: lint failed (exit {lint_rc}) (details: {lint_log})")
+
+                    test_rc, test_out = 0, ""
+                    if repo_cfg.test_cmd.strip():
+                        self.store.upsert_pr(ticket_id, pr.id, stage="test")
+                        test_rc, test_out, _ = run_repo_hook(repo_cfg.test_cmd, handle, timeout=600)
+                        if test_rc != 0:
+                            test_log = pr_dir / f"test-pass-{pass_idx}.log"
+                            test_log.write_text(test_out + "\n", encoding="utf-8")
+                            self._say(pr.id, f"Pass {pass_idx}/{total_passes}: tests failed (exit {test_rc}) (details: {test_log})")
+
+                    code_blockers: List[str] = []
+                    if lint_rc != 0:
+                        code_blockers.append(f"lint_cmd failed (exit {lint_rc})")
+                    if test_rc != 0:
+                        code_blockers.append(f"test_cmd failed (exit {test_rc})")
+
+                    ver_res: Dict[str, Any] = {
+                        "ok": True,
+                        "verdict": "SKIPPED_NO_VERIGATE",
+                        "vrr_stop": {"decision": "STOP_PASS"},
+                        "code_blockers": [],
+                        "majors": [],
+                        "report_markdown": "",
+                        "redacted_holdout_output": "",
+                        "catch_findings": "",
+                        "pass_report_path": "",
+                        "cost_usd": 0.0,
+                    }
+                    if verigate_bin and lint_rc == 0 and test_rc == 0:
+                        self.store.upsert_pr(ticket_id, pr.id, stage="verigate")
+                        self._log(ticket_id, "verigate", "info", f"Starting verify pass {pass_idx}/{total_passes}", pr_id=pr.id)
+                        rem_cost = max(0.0, self.cfg.factory.max_cost_per_pr_usd - pr_cost)
+                        ver_res = run_verigate_pass(
+                            handle.worktree_path,
+                            pr=pr,
+                            base_branch=base_branch,
+                            verigate_bin=verigate_bin,
+                            claude_bin=claude_bin,
+                            cfg=self.cfg,
+                            repo_cfg=repo_cfg,
+                            env=handle.env,
+                            pr_dir=pr_dir,
+                            pass_num=pass_idx,
+                            max_passes=total_passes,
+                            has_seal=has_seal,
+                            remaining_cost_usd=rem_cost,
+                            progress=lambda m, _pid=pr.id, _pi=pass_idx, _tp=total_passes: self._say(_pid, f"Pass {_pi}/{_tp}: {m}"),
+                        )
+                        v_cost = float(ver_res.get("cost_usd") or 0.0)
+                        pr_cost += v_cost
+                        self.store.add_cost(ticket_id, pr.id, v_cost)
+                        code_blockers.extend(ver_res.get("code_blockers") or [])
+                        pass_rpt = str(ver_res.get("pass_report_path") or pr_dir)
+                        self._say(
+                            pr.id,
+                            f"Pass {pass_idx}/{total_passes}: {ver_res.get('verdict')} — "
+                            f"{len(code_blockers)} blocker(s), {len(ver_res.get('majors') or [])} Major(s) "
+                            f"(${v_cost:.2f}, details: {pass_rpt})",
+                        )
+
+                    final_verdict = str(ver_res.get("verdict") or "UNKNOWN")
+                    final_blockers = code_blockers
+                    final_majors = list(ver_res.get("majors") or [])
+                    final_md = str(ver_res.get("report_markdown") or "")
+
+                    if not code_blockers:
+                        passed_all = True
+                        break
+
+                    # Enforce hard repair cap + VRR-Stop
+                    vrr_dec = str((ver_res.get("vrr_stop") or {}).get("decision") or "")
+                    if pass_idx > max_repairs:
+                        self._log(ticket_id, "verify", "warn", f"{pr.id} hit max_repair_passes ({max_repairs})", pr_id=pr.id)
+                        self._say(pr.id, f"Hit max_repair_passes ({max_repairs}) — stopping (details: {pr_dir})")
+                        break
+                    if vrr_dec in ("STOP_STALLED", "STOP_REGRESSING", "STOP_CAP"):
+                        self._log(ticket_id, "verify", "warn", f"{pr.id} halted by VRR-Stop: {vrr_dec}", pr_id=pr.id)
+                        self._say(pr.id, f"Halted by VRR-Stop: {vrr_dec} (details: {pr_dir})")
+                        break
+                    if self.cfg.factory.max_cost_per_pr_usd > 0 and pr_cost >= self.cfg.factory.max_cost_per_pr_usd:
+                        self._log(ticket_id, "verify", "warn", f"{pr.id} hit cost cap (${pr_cost:.2f})", pr_id=pr.id)
+                        self._say(pr.id, f"Hit cost cap (${pr_cost:.2f}) — stopping (details: {pr_dir})")
+                        break
+
+                    # Bounded repair turn
+                    repairs_used += 1
+                    repair_log = pr_dir / f"repair-{repairs_used}.jsonl"
+                    self.store.upsert_pr(ticket_id, pr.id, stage=f"repair-{repairs_used}", repair_pass=repairs_used)
+                    self._log(ticket_id, "repair", "info", f"Starting repair {repairs_used}/{max_repairs}", pr_id=pr.id)
+                    self._say(pr.id, f"Repair {repairs_used}/{max_repairs}: fixing {len(code_blockers)} blocker(s)... (details: {repair_log})")
+                    rep_hr = run_claude_headless(
+                        build_repair_prompt(
+                            plan,
+                            pr,
+                            pass_num=repairs_used,
+                            max_passes=max_repairs,
+                            code_blockers=code_blockers,
+                            lint_output=lint_out if lint_rc != 0 else "",
+                            test_output=test_out if test_rc != 0 else "",
+                            verigate_summary=final_md,
+                            redacted_holdout_output=str(ver_res.get("redacted_holdout_output") or ""),
+                            catch_findings=str(ver_res.get("catch_findings") or ""),
+                        ),
+                        handle.worktree_path,
+                        claude_bin=claude_bin,
+                        model=self.cfg.factory.model,
+                        allowed_tools=self.cfg.factory.allowed_tools,
+                        mcp_config=repo_cfg.mcp_config,
+                        max_turns=min(self.cfg.factory.max_turns, 25),
+                        max_cost_usd=max(0.5, self.cfg.factory.max_cost_per_pr_usd - pr_cost),
+                        stall_timeout_sec=self.cfg.factory.stall_timeout_sec,
+                        job_timeout_sec=self.cfg.factory.job_timeout_sec,
+                        context_limit_tokens=self.cfg.factory.context_limit_tokens,
+                        env=handle.env,
+                        transcript_path=repair_log,
+                        max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+                    )
+                    pr_cost += rep_hr.cost_usd
+                    self.store.add_cost(ticket_id, pr.id, rep_hr.cost_usd)
+                    if not rep_hr.ok:
+                        final_blockers.append(f"Repair failed ({rep_hr.failure_kind}): {rep_hr.failure_message}")
+                        self._say(pr.id, f"Repair {repairs_used}/{max_repairs} failed: {rep_hr.failure_kind} (details: {repair_log})")
+                        break
+                    self._say(pr.id, f"Repair {repairs_used}/{max_repairs} done (${rep_hr.cost_usd:.2f})")
+
+            # 3. Deterministic commit, push & Draft PR creation (remote ops run from repo_cfg.path)
+            if handle is not None:
+                commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
             ok_push, push_msg = push_branch(
-                handle.worktree_path,
+                repo_cfg.path,
                 branch_name,
                 local_only=self.cfg.factory.local_only,
+                gh_bin=gh_bin,
+                gh_user=repo_cfg.gh_user,
+                gh_hostname=repo_cfg.gh_hostname,
             )
             if not ok_push:
                 final_blockers.append(push_msg)
+                pr_res: Dict[str, Any] = {
+                    "ok": False,
+                    "skipped": True,
+                    "pr_number": None,
+                    "pr_url": None,
+                    "base": base_branch,
+                    "error": push_msg,
+                }
+            else:
+                elapsed = round(time.monotonic() - t0, 2)
+                pr_body = _format_pr_body(
+                    plan,
+                    pr,
+                    base_branch,
+                    status="DRAFT_OPEN" if passed_all else "BLOCKED",
+                    verdict=final_verdict,
+                    code_blockers=final_blockers,
+                    majors=final_majors,
+                    verigate_md=final_md,
+                    cost_usd=pr_cost,
+                    elapsed_sec=elapsed,
+                    repair_passes=repairs_used,
+                )
+                labels = ("needs-human",) if not passed_all else ()
+                pr_res = create_or_update_draft_pr(
+                    repo_cfg.path,
+                    gh_bin=gh_bin,
+                    base_branch=base_branch,
+                    head_branch=branch_name,
+                    title=f"[{ticket_id}] {pr.title}",
+                    body=pr_body,
+                    labels=labels,
+                    local_only=self.cfg.factory.local_only,
+                    gh_user=repo_cfg.gh_user,
+                    gh_hostname=repo_cfg.gh_hostname,
+                )
+                if not pr_res.get("ok"):
+                    final_blockers.append(f"gh pr failed: {pr_res.get('error') or 'unknown error'}")
 
-            pr_status = "DRAFT_OPEN" if passed_all and ok_push else "BLOCKED"
-            elapsed = round(time.monotonic() - t0, 2)
-            pr_body = _format_pr_body(
-                plan,
-                pr,
-                base_branch,
-                status=pr_status,
-                verdict=final_verdict,
-                code_blockers=final_blockers,
-                majors=final_majors,
-                verigate_md=final_md,
-                cost_usd=pr_cost,
-                elapsed_sec=elapsed,
-                repair_passes=repairs_used,
-            )
-            labels = ("needs-human",) if pr_status == "BLOCKED" else ()
-            pr_res = create_or_update_draft_pr(
-                handle.worktree_path,
-                gh_bin=gh_bin,
-                base_branch=base_branch,
-                head_branch=branch_name,
-                title=f"[{ticket_id}] {pr.title}",
-                body=pr_body,
-                labels=labels,
-                local_only=self.cfg.factory.local_only,
-            )
+            pr_ok = passed_all and ok_push and bool(pr_res.get("ok") or pr_res.get("skipped"))
+            pr_status = "DRAFT_OPEN" if pr_ok else "BLOCKED"
             self.store.upsert_pr(
                 ticket_id,
                 pr.id,
@@ -866,7 +979,13 @@ class ForgeEngine:
             if not row or row["status"] != "DRAFT_OPEN":
                 continue
             repo_cfg = self.cfg.repos[pr.repo]
-            state = get_pr_state(repo_cfg.path, gh_bin, row.get("pr_number"))
+            state = get_pr_state(
+                repo_cfg.path,
+                gh_bin,
+                row.get("pr_number"),
+                gh_user=repo_cfg.gh_user,
+                gh_hostname=repo_cfg.gh_hostname,
+            )
             if state == "MERGED" or (
                 self.cfg.factory.local_only
                 and row.get("branch_name")
@@ -896,12 +1015,22 @@ class ForgeEngine:
                 old_up,
                 self.store.state_dir,
                 local_only=self.cfg.factory.local_only,
+                gh_bin=gh_bin,
+                gh_user=repo_cfg.gh_user,
+                gh_hostname=repo_cfg.gh_hostname,
             )
             if not ok_rb:
                 actions.append({"pr_id": pr.id, "action": "REBASE_FAILED", "detail": rb_msg})
                 self._log(ticket_id, "sync", "error", f"{pr.id} rebase failed: {rb_msg}", pr_id=pr.id)
                 continue
-            retarget_pr_base(repo_cfg.path, gh_bin, row.get("pr_number"), repo_cfg.base_branch)
+            retarget_pr_base(
+                repo_cfg.path,
+                gh_bin,
+                row.get("pr_number"),
+                repo_cfg.base_branch,
+                gh_user=repo_cfg.gh_user,
+                gh_hostname=repo_cfg.gh_hostname,
+            )
             seal_ok, seal_msg = rebase_repo_seal(repo_cfg.path, repo_cfg.base_branch, verigate_bin)
             self.store.upsert_pr(ticket_id, pr.id, base_branch=repo_cfg.base_branch, pr_base=repo_cfg.base_branch)
             actions.append({

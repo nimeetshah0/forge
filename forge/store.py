@@ -287,12 +287,12 @@ class ForgeStore:
                 if keep:
                     placeholders = ", ".join("?" for _ in keep)
                     conn.execute(
-                        f"DELETE FROM prs WHERE ticket_id = ? AND status = 'PENDING' AND pr_id NOT IN ({placeholders})",
+                        f"DELETE FROM prs WHERE ticket_id = ? AND status IN ('PENDING', 'BLOCKED', 'FAILED') AND pr_id NOT IN ({placeholders})",
                         [ticket_id, *keep],
                     )
                 else:
                     conn.execute(
-                        "DELETE FROM prs WHERE ticket_id = ? AND status = 'PENDING'",
+                        "DELETE FROM prs WHERE ticket_id = ? AND status IN ('PENDING', 'BLOCKED', 'FAILED')",
                         (ticket_id,),
                     )
                 conn.commit()
