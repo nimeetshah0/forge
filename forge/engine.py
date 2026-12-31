@@ -177,8 +177,10 @@ def _format_pr_body(
     return "\n".join(lines).strip() + "\n"
 
 
-def _branch_name_for(ticket_id: str, pr_id: str) -> str:
-    return f"forge/{safe_slug(ticket_id).lower()}-{safe_slug(pr_id).lower()}"
+def _branch_name_for(ticket_id: str, pr_id: str, *, prefix: Optional[str] = "forge") -> str:
+    slug = f"{safe_slug(ticket_id).lower()}-{safe_slug(pr_id).lower()}"
+    clean_prefix = (prefix or "").strip().strip("/")
+    return f"{clean_prefix}/{slug}" if clean_prefix else slug
 
 
 class ForgeEngine:
@@ -280,7 +282,15 @@ class ForgeEngine:
                     scope_tag=pr.scope_tag or pr.id,
                     target_files=pr.target_files,
                     summary=pr.summary,
-                    branch_name=_branch_name_for(ticket_id, pr.id),
+                    branch_name=_branch_name_for(
+                        ticket_id,
+                        pr.id,
+                        prefix=(
+                            self.cfg.repos[pr.repo].branch_prefix
+                            if self.cfg.repos[pr.repo].branch_prefix is not None
+                            else self.cfg.factory.branch_prefix
+                        ),
+                    ),
                     status="PENDING",
                     stage="planned",
                     last_verdict=None,
@@ -766,7 +776,17 @@ class ForgeEngine:
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         repo_cfg = self.cfg.repos[pr.repo]
-        branch_name = _branch_name_for(ticket_id, pr.id)
+        eff_prefix = (
+            repo_cfg.branch_prefix
+            if repo_cfg.branch_prefix is not None
+            else self.cfg.factory.branch_prefix
+        )
+        prior_branch = str((prior_row or {}).get("branch_name") or "").strip()
+        if delivery_only and prior_branch:
+            branch_name = prior_branch
+        else:
+            branch_name = _branch_name_for(ticket_id, pr.id, prefix=eff_prefix)
+            self.store.upsert_pr(ticket_id, pr.id, branch_name=branch_name)
         pr_dir = self.store.run_dir(ticket_id) / pr.id
         pr_dir.mkdir(parents=True, exist_ok=True)
         claude_bin = discover_claude_bin(self.cfg.factory)

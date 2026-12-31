@@ -102,6 +102,7 @@ class FactorySettings:
     state_dir: Optional[str] = None
     gh_user: Optional[str] = None
     gh_hostname: Optional[str] = None
+    branch_prefix: str = "forge"
 
 
 @dataclass
@@ -127,6 +128,7 @@ class RepoConfig:
     mcp_config: Optional[str] = None
     gh_user: Optional[str] = None
     gh_hostname: Optional[str] = None
+    branch_prefix: Optional[str] = None
 
 
 @dataclass
@@ -376,6 +378,12 @@ def discover_config_path(explicit: Optional[Path] = None, cwd: Optional[Path] = 
     return None
 
 
+def _clean_branch_prefix(raw: Any, default: str) -> str:
+    if raw is None:
+        return default
+    return str(raw).strip().strip("/")
+
+
 def _coerce_str_list(val: Any, default: Sequence[str]) -> List[str]:
     if val is None:
         return list(default)
@@ -425,6 +433,7 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         state_dir=str(f_raw["state_dir"]) if f_raw.get("state_dir") else None,
         gh_user=str(f_raw["gh_user"]).strip() if f_raw.get("gh_user") and str(f_raw["gh_user"]).strip() else None,
         gh_hostname=str(f_raw["gh_hostname"]).strip() if f_raw.get("gh_hostname") and str(f_raw["gh_hostname"]).strip() else None,
+        branch_prefix=_clean_branch_prefix(f_raw.get("branch_prefix"), "forge"),
     )
 
     t_raw = data.get("tracker") if isinstance(data.get("tracker"), dict) else {}
@@ -471,6 +480,7 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
             mcp_config=mcp_cfg,
             gh_user=repo_gh_user,
             gh_hostname=repo_gh_host,
+            branch_prefix=_clean_branch_prefix(rinfo.get("branch_prefix"), factory.branch_prefix),
         )
 
     e_raw = data.get("egm") if isinstance(data.get("egm"), dict) else {}

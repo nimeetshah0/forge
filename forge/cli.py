@@ -30,6 +30,8 @@ max_repair_passes = 2
 stacked_mode = "stack"
 stall_timeout_sec = 300
 job_timeout_sec = 1800
+# Branch prefix for created PR branches (e.g. "your-initials" -> your-initials/<ticket>-pr-1)
+branch_prefix = "forge"
 # Optional scoped MCP config (defaults to empty so global MCPs never leak in)
 # mcp_config = "/path/to/scoped-mcp.json"
 

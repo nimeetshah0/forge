@@ -529,6 +529,7 @@ fetch_cmd = "{tracker_bin} view {{ticket_id}}"
 [repos.app]
 path = "{repo}"
 base_branch = "main"
+branch_prefix = "dev"
 """,
                 encoding="utf-8",
             )
@@ -816,7 +817,7 @@ gh_user = "work-user"
             upstream_sha = _git(other, "rev-parse", "HEAD")
 
             # Create a stale local branch for pr-1 off old commit A
-            _git(repo, "branch", "forge/ticket-960-pr-1", "main")
+            _git(repo, "branch", "dev/ticket-960-pr-1", "main")
             stale_sha = _git(repo, "rev-parse", "main")
             self.assertNotEqual(stale_sha, upstream_sha)
 
@@ -888,6 +889,7 @@ fetch_cmd = "{tracker_bin} view {{ticket_id}}"
 [repos.app]
 path = "{repo}"
 base_branch = "main"
+branch_prefix = "dev"
 """,
                 encoding="utf-8",
             )
@@ -905,13 +907,14 @@ base_branch = "main"
 
             # 1. Local main working tree was NOT mutated (still at commit A)
             self.assertEqual((repo / "shared.py").read_text(encoding="utf-8"), "VERSION = 1\n")
-            # 2. Reconcile deleted the stale branch and re-cut forge/ticket-960-pr-1 off origin/main (commit B)
-            self.assertIn("VERSION = 2", _git(repo, "show", "forge/ticket-960-pr-1:shared.py"))
-            self.assertEqual(_git(repo, "merge-base", upstream_sha, "forge/ticket-960-pr-1"), upstream_sha)
-            # 3. GitHub PR was created with --base main (NOT origin/main)
+            # 2. Reconcile deleted the stale branch and re-cut dev/ticket-960-pr-1 off origin/main (commit B)
+            self.assertIn("VERSION = 2", _git(repo, "show", "dev/ticket-960-pr-1:shared.py"))
+            self.assertEqual(_git(repo, "merge-base", upstream_sha, "dev/ticket-960-pr-1"), upstream_sha)
+            # 3. GitHub PR was created with --base main (NOT origin/main) and configured branch prefix
             gh_calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
             create_call = next(c for c in gh_calls if c[:2] == ["pr", "create"])
             self.assertEqual(create_call[create_call.index("--base") + 1], "main")
+            self.assertEqual(create_call[create_call.index("--head") + 1], "dev/ticket-960-pr-1")
 
 
 if __name__ == "__main__":

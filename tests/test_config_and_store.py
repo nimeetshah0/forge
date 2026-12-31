@@ -212,6 +212,40 @@ max_cost_usd = 2.25
             self.assertFalse(empty_cfg.polish.simplify)
             self.assertFalse(empty_cfg.polish.overengineering)
 
+    def test_branch_prefix_inheritance_override_and_formatting(self) -> None:
+        from forge.engine import _branch_name_for
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "forge.toml"
+            cfg_p.write_text(
+                """
+[factory]
+branch_prefix = "dev/"
+
+[repos.api]
+path = "./api"
+
+[repos.web]
+path = "./web"
+branch_prefix = "team"
+
+[repos.bare]
+path = "./bare"
+branch_prefix = ""
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_p)
+            self.assertEqual(cfg.factory.branch_prefix, "dev")
+            self.assertEqual(cfg.repos["api"].branch_prefix, "dev")
+            self.assertEqual(cfg.repos["web"].branch_prefix, "team")
+            self.assertEqual(cfg.repos["bare"].branch_prefix, "")
+
+            self.assertEqual(_branch_name_for("ENG-42", "pr-1"), "forge/eng-42-pr-1")
+            self.assertEqual(_branch_name_for("ENG-42", "pr-1", prefix=cfg.repos["api"].branch_prefix), "dev/eng-42-pr-1")
+            self.assertEqual(_branch_name_for("ENG-42", "pr-2", prefix=cfg.repos["web"].branch_prefix), "team/eng-42-pr-2")
+            self.assertEqual(_branch_name_for("ENG-42", "pr-3", prefix=cfg.repos["bare"].branch_prefix), "eng-42-pr-3")
+
 
 if __name__ == "__main__":
     unittest.main()
