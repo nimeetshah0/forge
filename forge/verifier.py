@@ -47,8 +47,10 @@ def seal_repo_holdouts(
     cfg: ForgeConfig,
     env: Dict[str, str],
     run_dir: Path,
+    base_ref: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Initialize eval brief once per repo and invoke clean-room eval-author to seal holdouts."""
+    eff_base = base_ref or repo_cfg.base_branch
     target_files: List[str] = []
     seen = set()
     for p in prs_for_repo:
@@ -61,7 +63,7 @@ def seal_repo_holdouts(
         "acceptance", "init",
         "--repo", str(repo_cfg.path),
         "--requirements-file", str(spec_file),
-        "--base", repo_cfg.base_branch,
+        "--base", eff_base,
         "--json",
     ]
     if target_files:
@@ -85,7 +87,7 @@ def seal_repo_holdouts(
         sealed_dir,
         repo_cfg.name,
         prs_for_repo,
-        repo_cfg.base_branch,
+        eff_base,
         verigate_bin=verigate_bin,
     )
     hr = run_claude_headless(

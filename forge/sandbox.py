@@ -8,7 +8,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import ForgeConfig, RepoConfig, build_sanitized_env
 from .store import ForgeStore, safe_slug
@@ -111,6 +111,8 @@ class SandboxManager:
         repo_cfg: RepoConfig,
         branch_name: str,
         base_branch: str,
+        *,
+        base_ref: Optional[str] = None,
     ) -> SandboxHandle:
         if not repo_cfg.path.is_dir():
             raise SandboxError(f"Repo path does not exist: {repo_cfg.path}")
@@ -156,7 +158,8 @@ class SandboxManager:
             if _branch_exists(repo_cfg.path, branch_name):
                 rc, out, err = _git(repo_cfg.path, "worktree", "add", str(wt_path), branch_name)
             else:
-                rc, out, err = _git(repo_cfg.path, "worktree", "add", "-b", branch_name, str(wt_path), base_branch)
+                start_ref = base_ref or base_branch
+                rc, out, err = _git(repo_cfg.path, "worktree", "add", "-b", branch_name, str(wt_path), start_ref)
             if rc != 0:
                 raise SandboxError(f"git worktree add failed: {err or out}")
 

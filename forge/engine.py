@@ -27,8 +27,11 @@ from .git_ops import (
     branch_exists,
     commit_all,
     create_or_update_draft_pr,
+    delete_local_branch,
     diff_summary,
+    fetch_base_branch,
     get_pr_state,
+    has_origin_remote,
     is_ancestor,
     push_branch,
     rebase_branch_onto,
@@ -222,6 +225,33 @@ class ForgeEngine:
         except json.JSONDecodeError:
             return None
 
+    def _resolve_fresh_base_ref(
+        self,
+        ticket_id: str,
+        repo_cfg: RepoConfig,
+        base_branch: str,
+        *,
+        pr_id: Optional[str] = None,
+        is_root: bool = True,
+    ) -> str:
+        """Fetch latest `origin/<base_branch>` for root PRs without mutating main checkout."""
+        if not is_root:
+            return base_branch
+        gh_bin = discover_gh_bin(self.cfg.factory)
+        ok_f, resolved_ref, f_msg = fetch_base_branch(
+            repo_cfg.path,
+            base_branch,
+            local_only=self.cfg.factory.local_only,
+            gh_bin=gh_bin,
+            gh_user=repo_cfg.gh_user,
+            gh_hostname=repo_cfg.gh_hostname,
+        )
+        if ok_f:
+            return resolved_ref
+        self._log(ticket_id, "fetch", "warn", f"Could not fetch {base_branch}: {f_msg}", pr_id=pr_id)
+        self._say(pr_id or ticket_id, f"WARN fetch origin/{base_branch} failed (falling back to local ref): {f_msg}")
+        return base_branch
+
     def _save_plan(self, ticket_id: str, plan: TicketPlan, *, update_pending: bool = False) -> Path:
         rdir = self.store.run_dir(ticket_id)
         plan_path = rdir / "plan.json"
@@ -229,6 +259,14 @@ class ForgeEngine:
         design_md = plan.design_markdown.strip() or _format_plan_markdown(plan)
         (rdir / "design.md").write_text(design_md + "\n", encoding="utf-8")
         self.store.upsert_run(ticket_id, plan_json=json.dumps(plan.to_dict()))
+        if update_pending:
+            # Clear stale local branches for non-opened/non-merged PRs so reconciled runs start fresh
+            for old_row in self.store.list_prs(ticket_id):
+                if old_row.get("status") in ("PENDING", "BLOCKED", "FAILED"):
+                    old_branch = str(old_row.get("branch_name") or "").strip()
+                    old_repo = self.cfg.repos.get(str(old_row.get("repo_name") or ""))
+                    if old_branch and old_repo is not None:
+                        delete_local_branch(old_repo.path, old_branch)
         for pr in plan.prs:
             existing = self.store.get_pr(ticket_id, pr.id)
             if existing is None or (update_pending and existing.get("status") in ("PENDING", "BLOCKED", "FAILED")):
@@ -556,8 +594,9 @@ class ForgeEngine:
                 prs_by_repo.setdefault(p.repo, []).append(p)
             for rname, r_prs in prs_by_repo.items():
                 rcfg = self.cfg.repos[rname]
+                seal_base_ref = self._resolve_fresh_base_ref(ticket_id, rcfg, rcfg.base_branch, is_root=True)
                 seal_log = rdir / f"seal-{rname}.jsonl"
-                self._log(ticket_id, "seal", "info", f"Starting holdout seal for {rname}")
+                self._log(ticket_id, "seal", "info", f"Starting holdout seal for {rname} (base={seal_base_ref})")
                 self._say(ticket_id, f"Sealing Verigate holdouts for {rname}... (details: {seal_log})")
                 s_res = seal_repo_holdouts(
                     repo_cfg=rcfg,
@@ -568,6 +607,7 @@ class ForgeEngine:
                     cfg=self.cfg,
                     env=build_sanitized_env(rcfg),
                     run_dir=rdir,
+                    base_ref=seal_base_ref,
                 )
                 s_cost = float(s_res.get("cost_usd") or 0.0)
                 self.store.add_cost(ticket_id, None, s_cost)
@@ -754,12 +794,21 @@ class ForgeEngine:
                 )
                 self._say(pr.id, f"Already verified ({final_verdict}); retrying push & Draft PR for {branch_name}...")
             else:
-                handle = self.sandboxes.open_sandbox(ticket_id, pr.id, repo_cfg, branch_name, base_branch)
-                self._log(ticket_id, "sandbox_up", "info", f"Opened slot-{handle.slot_id} ({branch_name} off {base_branch})", pr_id=pr.id)
-                self._say(pr.id, f"Opening worktree {branch_name} off {base_branch} (slot-{handle.slot_id})")
+                is_root = same_repo_parent(pr, plan) is None
+                base_ref = self._resolve_fresh_base_ref(ticket_id, repo_cfg, base_branch, pr_id=pr.id, is_root=is_root)
+                handle = self.sandboxes.open_sandbox(
+                    ticket_id,
+                    pr.id,
+                    repo_cfg,
+                    branch_name,
+                    base_branch,
+                    base_ref=base_ref,
+                )
+                self._log(ticket_id, "sandbox_up", "info", f"Opened slot-{handle.slot_id} ({branch_name} off {base_ref})", pr_id=pr.id)
+                self._say(pr.id, f"Opening worktree {branch_name} off {base_ref} (slot-{handle.slot_id})")
 
                 parent_diff = ""
-                if same_repo_parent(pr, plan) is not None:
+                if not is_root:
                     parent_base = repo_cfg.base_branch
                     parent_diff = diff_summary(repo_cfg.path, parent_base, base_branch)
 
@@ -858,7 +907,7 @@ class ForgeEngine:
                         ver_res = run_verigate_pass(
                             handle.worktree_path,
                             pr=pr,
-                            base_branch=base_branch,
+                            base_branch=base_ref,
                             verigate_bin=verigate_bin,
                             claude_bin=claude_bin,
                             cfg=self.cfg,
@@ -966,7 +1015,7 @@ class ForgeEngine:
                     if design_path.is_file()
                     else (plan.design_markdown or "")
                 )
-                pr_diff = diff_summary(handle.worktree_path, base_branch, "HEAD", max_chars=14000)
+                pr_diff = diff_summary(handle.worktree_path, base_ref, "HEAD", max_chars=14000)
                 if design_txt.strip() and pr_diff.strip():
                     self._say(pr.id, f"Running EGM drift check... (details: {pr_dir / 'egm-drift.md'})")
                     drift_res = run_egm_drift_check(
@@ -1156,7 +1205,12 @@ class ForgeEngine:
                 gh_user=repo_cfg.gh_user,
                 gh_hostname=repo_cfg.gh_hostname,
             )
-            seal_ok, seal_msg = rebase_repo_seal(repo_cfg.path, repo_cfg.base_branch, verigate_bin)
+            seal_base = (
+                f"origin/{repo_cfg.base_branch}"
+                if not self.cfg.factory.local_only and has_origin_remote(repo_cfg.path)
+                else repo_cfg.base_branch
+            )
+            seal_ok, seal_msg = rebase_repo_seal(repo_cfg.path, seal_base, verigate_bin)
             self.store.upsert_pr(ticket_id, pr.id, base_branch=repo_cfg.base_branch, pr_base=repo_cfg.base_branch)
             actions.append({
                 "pr_id": pr.id,

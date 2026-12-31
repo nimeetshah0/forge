@@ -784,6 +784,135 @@ gh_user = "work-user"
             self.assertEqual(reconciled_pr1["title"], "First updated")
             self.assertEqual(reconciled_pr1["last_verdict"], "VERIGATE PASS")
 
+    def test_fetches_origin_base_and_clears_stale_branch_on_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            repo = root / "app"
+            bare = root / "app.git"
+            other = root / "other"
+            gh_log = root / "gh_calls.jsonl"
+
+            _git(root, "init", "--bare", str(bare))
+            repo.mkdir(parents=True)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Forge Test")
+            (repo / "shared.py").write_text("VERSION = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "commit A")
+            _git(repo, "remote", "add", "origin", str(bare))
+            _git(repo, "push", "-u", "origin", "main")
+            _git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+
+            # Advance origin/main to commit B from a second clone, leaving local repo on stale commit A
+            _git(root, "clone", str(bare), str(other))
+            _git(other, "config", "user.email", "other@example.com")
+            _git(other, "config", "user.name", "Other Dev")
+            (other / "shared.py").write_text("VERSION = 2\n", encoding="utf-8")
+            _git(other, "add", ".")
+            _git(other, "commit", "-m", "commit B upstream")
+            _git(other, "push", "origin", "main")
+            upstream_sha = _git(other, "rev-parse", "HEAD")
+
+            # Create a stale local branch for pr-1 off old commit A
+            _git(repo, "branch", "forge/ticket-960-pr-1", "main")
+            stale_sha = _git(repo, "rev-parse", "main")
+            self.assertNotEqual(stale_sha, upstream_sha)
+
+            tracker_bin = _write_exec(
+                root / "tracker_cli",
+                """
+import json, sys
+if sys.argv[1] == "view":
+    print(json.dumps({"id": sys.argv[2], "title": "Fresh base test", "body": "Avoid merge conflicts."}))
+""",
+            )
+            gh_bin = _write_exec(
+                root / "fake_gh",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(gh_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if args[:2] == ["pr", "list"]:
+    print("[]")
+elif args[:2] == ["pr", "create"]:
+    print("https://example.com/org/repo/pull/201")
+elif args[:2] == ["pr", "view"]:
+    print(json.dumps({{"number": 201, "url": "https://example.com/org/repo/pull/201"}}))
+""",
+            )
+            claude_bin = _write_exec(
+                root / "fake_claude",
+                """
+import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+def emit(text, cost=0.10):
+    print(json.dumps({"type": "result", "result": text, "total_cost_usd": cost, "num_turns": 1}), flush=True)
+if "planning a multi-PR implementation" in prompt or "reconciling an existing" in prompt:
+    plan = {
+        "ticket_id": "TICKET-960",
+        "title": "Fresh base test",
+        "summary": "Add feature.py",
+        "prs": [
+            {"id": "pr-1", "repo": "app", "title": "Add feature", "summary": "add feature", "depends_on": [], "scope_tag": "pr-1", "target_files": ["feature.py"], "acceptance_criteria": ["works"]},
+        ],
+        "questions": [],
+        "design_markdown": "# Fresh base",
+    }
+    emit("```json\\n" + json.dumps(plan) + "\\n```")
+elif "implementing **pr-1**" in prompt:
+    (Path.cwd() / "feature.py").write_text("VALUE = 42\\n", encoding="utf-8")
+    emit("impl done")
+else:
+    emit("OK")
+""",
+            )
+            cfg_path = root / "forge.toml"
+            cfg_path.write_text(
+                f"""
+[factory]
+max_parallel_slots = 1
+max_cost_per_pr_usd = 5.0
+max_repair_passes = 0
+state_dir = "{state_dir}"
+claude_bin = "{claude_bin}"
+gh_bin = "{gh_bin}"
+
+[tracker]
+fetch_cmd = "{tracker_bin} view {{ticket_id}}"
+
+[repos.app]
+path = "{repo}"
+base_branch = "main"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            store = ForgeStore(cfg.resolved_state_dir)
+            eng = ForgeEngine(cfg, store)
+
+            r_plan = eng.run_ticket("TICKET-960", dry_run=True)
+            self.assertTrue(r_plan["ok"])
+            # Simulate previous BLOCKED run with stale branch
+            store.upsert_pr("TICKET-960", "pr-1", status="BLOCKED", stage="blocked", error="old")
+
+            r_exec = eng.approve_ticket("TICKET-960", answers="Proceed fresh", skip_seal=True)
+            self.assertTrue(r_exec["ok"], r_exec)
+
+            # 1. Local main working tree was NOT mutated (still at commit A)
+            self.assertEqual((repo / "shared.py").read_text(encoding="utf-8"), "VERSION = 1\n")
+            # 2. Reconcile deleted the stale branch and re-cut forge/ticket-960-pr-1 off origin/main (commit B)
+            self.assertIn("VERSION = 2", _git(repo, "show", "forge/ticket-960-pr-1:shared.py"))
+            self.assertEqual(_git(repo, "merge-base", upstream_sha, "forge/ticket-960-pr-1"), upstream_sha)
+            # 3. GitHub PR was created with --base main (NOT origin/main)
+            gh_calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            create_call = next(c for c in gh_calls if c[:2] == ["pr", "create"])
+            self.assertEqual(create_call[create_call.index("--base") + 1], "main")
+
 
 if __name__ == "__main__":
     unittest.main()

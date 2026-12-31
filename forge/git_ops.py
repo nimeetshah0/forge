@@ -37,6 +37,51 @@ def branch_exists(repo_path: Path, branch: str) -> bool:
     return rc == 0
 
 
+def delete_local_branch(repo_path: Path, branch: str) -> Tuple[bool, str]:
+    """Delete a local branch if present and not currently checked out."""
+    if not branch_exists(repo_path, branch):
+        return True, "not present"
+    rc_cur, cur, _ = _run_git(repo_path, "symbolic-ref", "--short", "HEAD")
+    if rc_cur == 0 and cur == branch:
+        return False, f"branch '{branch}' is currently checked out"
+    rc, out, err = _run_git(repo_path, "branch", "-D", branch)
+    if rc != 0:
+        return False, f"git branch -D {branch} failed: {err or out}"
+    return True, "deleted"
+
+
+def fetch_base_branch(
+    repo_path: Path,
+    base_branch: str,
+    *,
+    local_only: bool = False,
+    gh_bin: Optional[str] = None,
+    gh_user: Optional[str] = None,
+    gh_hostname: Optional[str] = None,
+) -> Tuple[bool, str, str]:
+    """Fetch `origin/<base_branch>` without mutating the checked-out working tree.
+
+    Returns `(ok, resolved_ref, detail)`. When origin is fetched, returns
+    `origin/<base_branch>` so worktrees, diffs, and Verigate seals anchor on
+    the latest upstream commit rather than a stale local branch.
+    """
+    if local_only or not has_origin_remote(repo_path):
+        return True, base_branch, "using local base branch"
+    with _REMOTE_AUTH_LOCK:
+        ok_auth, auth_msg = switch_gh_auth(gh_bin, gh_user, gh_hostname=gh_hostname, cwd=repo_path)
+        if not ok_auth:
+            return False, base_branch, auth_msg
+        rc, out, err = _run_git(repo_path, "fetch", "origin", base_branch, timeout=120)
+        if rc != 0:
+            return False, base_branch, f"git fetch origin {base_branch} failed: {err or out}"
+        rc_ref, _, _ = _run_git(repo_path, "rev-parse", "--verify", f"refs/remotes/origin/{base_branch}")
+        if rc_ref != 0:
+            return True, base_branch, "fetched origin (no remote tracking ref)"
+        # Safely fast-forward local base branch ONLY if not checked out / diverged
+        _run_git(repo_path, "fetch", "origin", f"{base_branch}:{base_branch}", timeout=60)
+        return True, f"origin/{base_branch}", f"fetched origin/{base_branch}"
+
+
 def switch_gh_auth(
     gh_bin: Optional[str],
     gh_user: Optional[str],
@@ -312,12 +357,16 @@ def rebase_branch_onto(
     gh_hostname: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Rebase a stacked child branch cleanly in an ephemeral worktree."""
-    if not local_only and has_origin_remote(main_repo):
-        with _REMOTE_AUTH_LOCK:
-            ok_auth, auth_msg = switch_gh_auth(gh_bin, gh_user, gh_hostname=gh_hostname, cwd=main_repo)
-            if not ok_auth:
-                return False, auth_msg
-            _run_git(main_repo, "fetch", "origin", new_base)
+    ok_f, target_ref, f_msg = fetch_base_branch(
+        main_repo,
+        new_base,
+        local_only=local_only,
+        gh_bin=gh_bin,
+        gh_user=gh_user,
+        gh_hostname=gh_hostname,
+    )
+    if not ok_f:
+        return False, f_msg
     wt_dir = state_dir / "worktrees" / f"sync-{branch.replace('/', '-')}"
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
     if wt_dir.exists():
@@ -329,7 +378,7 @@ def rebase_branch_onto(
     if rc_add != 0:
         return False, f"git worktree add failed: {err_add or out_add}"
     try:
-        rc_rb, out_rb, err_rb = _run_git(wt_dir, "rebase", "--onto", new_base, old_upstream, branch)
+        rc_rb, out_rb, err_rb = _run_git(wt_dir, "rebase", "--onto", target_ref, old_upstream, branch)
         if rc_rb != 0:
             _run_git(wt_dir, "rebase", "--abort")
             return False, f"rebase conflict: {err_rb or out_rb}"
@@ -344,7 +393,7 @@ def rebase_branch_onto(
         )
         if not ok_push:
             return False, push_msg
-        return True, f"rebased onto {new_base} ({push_msg})"
+        return True, f"rebased onto {target_ref} ({push_msg})"
     finally:
         _run_git(main_repo, "worktree", "remove", "--force", str(wt_dir))
         if wt_dir.exists():
