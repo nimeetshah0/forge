@@ -206,6 +206,7 @@ class ForgeEngine:
         else:
             claude_bin = discover_claude_bin(self.cfg.factory)
             first_repo = next(iter(self.cfg.repos.values()))
+            extra_dirs = [r.path for r in list(self.cfg.repos.values())[1:] if r.path.is_dir()]
             env = build_sanitized_env(first_repo)
             prompt = build_plan_prompt(ticket, self.cfg.repos, hydrated_context=hydrated, spec_text=spec_text)
             hr = run_claude_headless(
@@ -214,6 +215,7 @@ class ForgeEngine:
                 claude_bin=claude_bin,
                 model=self.cfg.factory.model,
                 allowed_tools=["Read", "Grep", "Glob"],
+                add_dirs=extra_dirs,
                 mcp_config=first_repo.mcp_config,
                 max_turns=min(self.cfg.factory.max_turns, 20),
                 max_cost_usd=self.cfg.factory.max_cost_per_pr_usd,

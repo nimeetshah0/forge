@@ -115,6 +115,117 @@ else:
             self.assertFalse(res.ok)
             self.assertEqual(res.failure_kind, "STALLED")
 
+    def test_multiturn_per_turn_context_does_not_false_trigger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            bin_p = _write_fake_claude(
+                d / "claude",
+                """
+import json
+for i in range(6):
+    ev = {
+        "type": "assistant",
+        "message": {
+            "id": f"msg_{i}",
+            "content": f"turn {i}",
+            "usage": {"input_tokens": 100, "cache_read_input_tokens": 40000, "output_tokens": 10},
+        },
+    }
+    print(json.dumps(ev), flush=True)
+    if i == 2:
+        # Duplicate message.id event should not double-count turns
+        print(json.dumps(ev), flush=True)
+print(json.dumps({
+    "type": "result",
+    "result": "done cleanly",
+    "total_cost_usd": 0.42,
+    "usage": {"input_tokens": 600, "cache_read_input_tokens": 240000, "output_tokens": 60},
+}), flush=True)
+""",
+            )
+            res = run_claude_headless(
+                "multi turn",
+                d,
+                claude_bin=bin_p,
+                context_limit_tokens=100000,
+                max_retries=0,
+            )
+            self.assertTrue(res.ok, res)
+            self.assertEqual(res.text, "done cleanly")
+            self.assertEqual(res.turns, 6)
+
+    def test_single_turn_context_pressure_uses_readonly_continuation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            seen = d / "seen.txt"
+            counter = d / "count.txt"
+            counter.write_text("0", encoding="utf-8")
+            bin_p = _write_fake_claude(
+                d / "claude",
+                f"""
+import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+Path({str(seen)!r}).write_text(prompt)
+p = Path({str(counter)!r})
+n = int(p.read_text()) + 1
+p.write_text(str(n))
+if n == 1:
+    print(json.dumps({{
+        "type": "assistant",
+        "message": {{
+            "id": "m1",
+            "content": "reading",
+            "usage": {{"input_tokens": 10000, "cache_creation_input_tokens": 50000, "cache_read_input_tokens": 60000, "output_tokens": 20}},
+        }},
+    }}), flush=True)
+else:
+    print(json.dumps({{"type": "result", "result": "ok", "total_cost_usd": 0.1}}), flush=True)
+""",
+            )
+            res = run_claude_headless(
+                "plan prompt",
+                d,
+                claude_bin=bin_p,
+                allowed_tools=["Read", "Grep", "Glob"],
+                context_limit_tokens=100000,
+                max_retries=2,
+            )
+            self.assertTrue(res.ok, res)
+            prompt_text = seen.read_text()
+            self.assertIn("Continuation (Fresh Read-Only Session)", prompt_text)
+            self.assertNotIn("git status", prompt_text)
+
+    def test_add_dirs_passes_extra_directories_and_skips_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            work = base / "repo1"
+            extra = base / "repo2"
+            missing = base / "missing"
+            work.mkdir()
+            extra.mkdir()
+            argv_log = base / "argv.json"
+            bin_p = _write_fake_claude(
+                base / "claude",
+                f"""
+import json, sys
+from pathlib import Path
+Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]))
+print(json.dumps({{"type": "result", "result": "ok", "total_cost_usd": 0.01}}), flush=True)
+""",
+            )
+            res = run_claude_headless(
+                "inspect",
+                work,
+                claude_bin=bin_p,
+                add_dirs=[work, extra, extra, missing],
+                max_retries=0,
+            )
+            self.assertTrue(res.ok, res)
+            argv = json.loads(argv_log.read_text())
+            add_dir_vals = [argv[i + 1] for i, a in enumerate(argv) if a == "--add-dir"]
+            self.assertEqual(add_dir_vals, [str(extra.resolve())])
+
 
 if __name__ == "__main__":
     unittest.main()

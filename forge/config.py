@@ -326,6 +326,7 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
     if stacked_mode not in ("stack", "wait_merge"):
         raise ValueError(f"Invalid factory.stacked_mode: {stacked_mode!r} (expected 'stack' or 'wait_merge')")
 
+    raw_ctx = int(f_raw.get("context_limit_tokens", 160000))
     factory = FactorySettings(
         max_parallel_slots=max(1, int(f_raw.get("max_parallel_slots", 2))),
         max_cost_per_pr_usd=float(f_raw.get("max_cost_per_pr_usd", 10.0)),
@@ -334,7 +335,7 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         stacked_mode=stacked_mode,
         stall_timeout_sec=max(10, int(f_raw.get("stall_timeout_sec", 300))),
         job_timeout_sec=max(30, int(f_raw.get("job_timeout_sec", 1800))),
-        context_limit_tokens=max(4000, int(f_raw.get("context_limit_tokens", 160000))),
+        context_limit_tokens=0 if raw_ctx <= 0 else max(4000, raw_ctx),
         max_rate_limit_sleep_sec=max(1, int(f_raw.get("max_rate_limit_sleep_sec", 900))),
         model=str(f_raw["model"]) if f_raw.get("model") else None,
         claude_bin=str(f_raw["claude_bin"]) if f_raw.get("claude_bin") else None,

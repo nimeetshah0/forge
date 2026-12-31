@@ -230,17 +230,22 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="forge", description="Local zero-infra multi-PR software factory.")
     p.add_argument("--config", default=None, help="Path to forge.toml / forge.json")
     p.add_argument("--state-dir", default=None, help="Override state directory (default: ~/.local/share/forge)")
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", default=argparse.SUPPRESS, help="Path to forge.toml / forge.json")
+    common.add_argument("--state-dir", default=argparse.SUPPRESS, help="Override state directory (default: ~/.local/share/forge)")
+
     sub = p.add_subparsers(dest="command", required=True)
 
-    c_init = sub.add_parser("init", help="Create a starter forge.toml in the current directory.")
+    c_init = sub.add_parser("init", parents=[common], help="Create a starter forge.toml in the current directory.")
     c_init.add_argument("--output", default=None)
     c_init.add_argument("--force", action="store_true")
     c_init.add_argument("--json", action="store_true")
 
-    c_doc = sub.add_parser("doctor", help="Check Python, git, gh, claude, verigate, and config.")
+    c_doc = sub.add_parser("doctor", parents=[common], help="Check Python, git, gh, claude, verigate, and config.")
     c_doc.add_argument("--json", action="store_true")
 
-    c_run = sub.add_parser("run", help="Intake ticket, draft multi-PR DAG + edge-case questions, pause for approval.")
+    c_run = sub.add_parser("run", parents=[common], help="Intake ticket, draft multi-PR DAG + edge-case questions, pause for approval.")
     c_run.add_argument("ticket_id")
     c_run.add_argument("--spec", default=None, help="Optional existing design/spec markdown file.")
     c_run.add_argument("--plan-file", default=None, help="Optional pre-written plan.json (skips planner LLM).")
@@ -250,31 +255,31 @@ def build_parser() -> argparse.ArgumentParser:
     c_run.add_argument("--skip-seal", action="store_true")
     c_run.add_argument("--json", action="store_true")
 
-    c_app = sub.add_parser("approve", help="Approve plan/answers, seal holdouts, and execute PR DAG.")
+    c_app = sub.add_parser("approve", parents=[common], help="Approve plan/answers, seal holdouts, and execute PR DAG.")
     c_app.add_argument("ticket_id")
     c_app.add_argument("--answers", default=None)
     c_app.add_argument("--answers-file", default=None)
     c_app.add_argument("--skip-seal", action="store_true")
     c_app.add_argument("--json", action="store_true")
 
-    c_res = sub.add_parser("resume", help="Resume a blocked or interrupted ticket run.")
+    c_res = sub.add_parser("resume", parents=[common], help="Resume a blocked or interrupted ticket run.")
     c_res.add_argument("ticket_id")
     c_res.add_argument("--json", action="store_true")
 
-    c_sync = sub.add_parser("sync", help="Detect merged parent PRs, rebase stacked children, and rebase Verigate seals.")
+    c_sync = sub.add_parser("sync", parents=[common], help="Detect merged parent PRs, rebase stacked children, and rebase Verigate seals.")
     c_sync.add_argument("ticket_id")
     c_sync.add_argument("--json", action="store_true")
 
-    c_st = sub.add_parser("status", help="Show status of all runs or a single ticket.")
+    c_st = sub.add_parser("status", parents=[common], help="Show status of all runs or a single ticket.")
     c_st.add_argument("ticket_id", nargs="?", default=None)
     c_st.add_argument("--json", action="store_true")
 
-    c_log = sub.add_parser("logs", help="Show event log for a ticket run.")
+    c_log = sub.add_parser("logs", parents=[common], help="Show event log for a ticket run.")
     c_log.add_argument("ticket_id")
     c_log.add_argument("--limit", type=int, default=200)
     c_log.add_argument("--json", action="store_true")
 
-    c_cln = sub.add_parser("clean", help="Clean orphan worktrees, test DBs, and stale slot locks.")
+    c_cln = sub.add_parser("clean", parents=[common], help="Clean orphan worktrees, test DBs, and stale slot locks.")
     c_cln.add_argument("--force", action="store_true")
     c_cln.add_argument("--json", action="store_true")
 

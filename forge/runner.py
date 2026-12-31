@@ -11,7 +11,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 
 _RATE_LIMIT_PAT = re.compile(
@@ -110,6 +110,8 @@ def _parse_single_attempt(
 
     session_id: Optional[str] = None
     turns = 0
+    seen_msg_ids: Set[str] = set()
+    current_context_tokens = 0
     input_tokens = 0
     output_tokens = 0
     cache_read_tokens = 0
@@ -161,7 +163,7 @@ def _parse_single_attempt(
         stderr_buf = b""
 
         def _handle_stdout_line(line: str) -> None:
-            nonlocal session_id, turns, input_tokens, output_tokens, cache_read_tokens
+            nonlocal session_id, turns, current_context_tokens, input_tokens, output_tokens, cache_read_tokens
             nonlocal cost_usd, final_text, failure_kind, failure_message, retry_after_sec
             nonlocal got_result_event, is_result_error
             if fh is not None:
@@ -191,16 +193,29 @@ def _parse_single_attempt(
                     retry_after_sec = float(ra)
                 return
             if ev_type == "assistant":
-                turns += 1
                 msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                msg_id = str(msg.get("id") or "").strip()
                 usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else (ev.get("usage") if isinstance(ev.get("usage"), dict) else {})
+                in_t = 0
+                cc_t = 0
+                out_t = 0
+                cr_t = 0
                 if usage:
                     in_t = int(usage.get("input_tokens") or 0)
+                    cc_t = int(usage.get("cache_creation_input_tokens") or 0)
                     out_t = int(usage.get("output_tokens") or 0)
                     cr_t = int(usage.get("cache_read_input_tokens") or usage.get("cache_read_tokens") or 0)
-                    input_tokens += in_t
-                    output_tokens += out_t
-                    cache_read_tokens += cr_t
+                    turn_ctx = in_t + cc_t + cr_t
+                    if turn_ctx > 0:
+                        current_context_tokens = turn_ctx
+                if not msg_id or msg_id not in seen_msg_ids:
+                    turns += 1
+                    if msg_id:
+                        seen_msg_ids.add(msg_id)
+                    if usage:
+                        input_tokens += in_t
+                        output_tokens += out_t
+                        cache_read_tokens += cr_t
                 content = msg.get("content")
                 if isinstance(content, str) and content.strip():
                     assistant_chunks.append(content.strip())
@@ -274,10 +289,9 @@ def _parse_single_attempt(
                             _terminate_proc(proc)
                             open_fds.clear()
                             break
-                        total_ctx = input_tokens + cache_read_tokens
-                        if context_limit_tokens > 0 and total_ctx > context_limit_tokens:
+                        if not got_result_event and context_limit_tokens > 0 and current_context_tokens > context_limit_tokens:
                             failure_kind = "CONTEXT_PRESSURE"
-                            failure_message = f"Context tokens {total_ctx} exceeded limit {context_limit_tokens}"
+                            failure_message = f"Context window {current_context_tokens} tokens exceeded limit {context_limit_tokens}"
                             _terminate_proc(proc)
                             open_fds.clear()
                             break
@@ -356,6 +370,7 @@ def run_claude_headless(
     claude_bin: Optional[str],
     model: Optional[str] = None,
     allowed_tools: Optional[Sequence[str]] = None,
+    add_dirs: Optional[Sequence[Path]] = None,
     mcp_config: Optional[str] = None,
     max_turns: int = 40,
     max_cost_usd: float = 10.0,
@@ -409,6 +424,14 @@ def run_claude_headless(
                 cmd.extend(["--allowedTools", ",".join(tools_list)])
             else:
                 cmd.extend(["--tools", ""])
+        if add_dirs:
+            workdir_res = workdir.resolve()
+            seen_dirs: Set[Path] = set()
+            for d in add_dirs:
+                d_res = Path(d).expanduser().resolve()
+                if d_res.is_dir() and d_res != workdir_res and d_res not in seen_dirs:
+                    seen_dirs.add(d_res)
+                    cmd.extend(["--add-dir", str(d_res)])
 
         total_cost = 0.0
         total_turns = 0
@@ -480,13 +503,24 @@ def run_claude_headless(
                 sleep_fn(wait_s)
             elif res.failure_kind == "CONTEXT_PRESSURE" and not continued_ctx:
                 continued_ctx = True
-                cur_prompt = (
-                    "## Continuation (Fresh Session)\n"
-                    "The previous session hit the context limit mid-task. "
-                    "Inspect `git status` and `git diff` first, avoid redoing completed work, "
-                    "and finish the remaining task below.\n\n"
-                    + prompt
+                is_readonly = allowed_tools is not None and not any(
+                    t in ("Edit", "Write", "Bash", "NotebookEdit") for t in allowed_tools
                 )
+                if is_readonly:
+                    cur_prompt = (
+                        "## Continuation (Fresh Read-Only Session)\n"
+                        "The previous read-only session hit the context window limit before finishing. "
+                        "Read only the minimal remaining files needed and immediately output the requested JSON.\n\n"
+                        + prompt
+                    )
+                else:
+                    cur_prompt = (
+                        "## Continuation (Fresh Session)\n"
+                        "The previous session hit the context limit mid-task. "
+                        "Inspect `git status` and `git diff` first, avoid redoing completed work, "
+                        "and finish the remaining task below.\n\n"
+                        + prompt
+                    )
             else:
                 sleep_fn(min(2.0 * (attempt + 1), 10.0))
 

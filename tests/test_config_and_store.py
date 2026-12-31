@@ -10,6 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from forge.cli import build_parser
 from forge.config import RepoConfig, TrackerConfig, build_sanitized_env, load_config, parse_toml
 from forge.store import ForgeStore
 from forge.tracker import TrackerAdapter
@@ -106,6 +107,22 @@ class TestConfigAndStore(unittest.TestCase):
             ok, _ = adapter.comment("ENG-7", "line1\nline2 'quoted'")
             self.assertTrue(ok)
             self.assertEqual(out_log.read_text(encoding="utf-8"), "line1\nline2 'quoted'")
+
+    def test_cli_config_and_state_dir_work_before_and_after_subcommand(self) -> None:
+        parser = build_parser()
+        a_before = parser.parse_args(["--config", "forge.toml", "--state-dir", "/tmp/s", "doctor"])
+        a_after = parser.parse_args(["doctor", "--config", "forge.toml", "--state-dir", "/tmp/s"])
+        self.assertEqual(a_before.config, "forge.toml")
+        self.assertEqual(a_after.config, "forge.toml")
+        self.assertEqual(a_before.state_dir, "/tmp/s")
+        self.assertEqual(a_after.state_dir, "/tmp/s")
+
+    def test_context_limit_tokens_zero_disables_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "forge.toml"
+            cfg_p.write_text("[factory]\ncontext_limit_tokens = 0\n", encoding="utf-8")
+            cfg = load_config(cfg_p)
+            self.assertEqual(cfg.factory.context_limit_tokens, 0)
 
 
 if __name__ == "__main__":
