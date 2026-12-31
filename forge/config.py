@@ -26,6 +26,60 @@ DEFAULT_STRIP_ENV = [
 
 DEFAULT_ALLOWED_TOOLS = ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
 
+DEFAULT_EGM_LEAN_REVIEWERS = [
+    "codebase_details",
+    "implementation_readiness",
+    "design_critic",
+]
+
+DEFAULT_EGM_SPEC_REVIEWERS = [
+    "codebase_details",
+    "implementation_readiness",
+]
+
+EGM_CANONICAL_REVIEWERS = (
+    "codebase_details",
+    "implementation_readiness",
+    "design_critic",
+    "zoom_out",
+    "comprehension",
+    "structural",
+    "style",
+    "inventive_catalyst",
+)
+
+EGM_REVIEWER_ALIASES = {
+    "codebase_details": "codebase_details",
+    "egm_codebase_details": "codebase_details",
+    "implementation_readiness": "implementation_readiness",
+    "egm_implementation_readiness": "implementation_readiness",
+    "design_critic": "design_critic",
+    "design": "design_critic",
+    "egm_design": "design_critic",
+    "egm_design_critic": "design_critic",
+    "zoom_out": "zoom_out",
+    "egm_zoom_out": "zoom_out",
+    "comprehension": "comprehension",
+    "egm_comprehension": "comprehension",
+    "structural": "structural",
+    "egm_structural": "structural",
+    "style": "style",
+    "egm_style": "style",
+    "inventive_catalyst": "inventive_catalyst",
+    "egm_inventive_catalyst": "inventive_catalyst",
+}
+
+
+def normalize_egm_reviewer(name: str) -> str:
+    """Normalize an EGM reviewer name/alias to its canonical shortname."""
+    key = str(name or "").strip().lower().replace("-", "_")
+    canonical = EGM_REVIEWER_ALIASES.get(key)
+    if canonical is None:
+        raise ValueError(
+            f"Unknown EGM reviewer {name!r} (allowed: {', '.join(EGM_CANONICAL_REVIEWERS)})"
+        )
+    return canonical
+
 
 @dataclass
 class FactorySettings:
@@ -76,11 +130,22 @@ class RepoConfig:
 
 
 @dataclass
+class EgmConfig:
+    mode: str = "off"
+    plugin_dir: Optional[str] = None
+    reviewers: List[str] = field(default_factory=lambda: list(DEFAULT_EGM_LEAN_REVIEWERS))
+    spec_reviewers: List[str] = field(default_factory=lambda: list(DEFAULT_EGM_SPEC_REVIEWERS))
+    drift_report: bool = False
+    max_review_cost_usd: float = 2.0
+
+
+@dataclass
 class ForgeConfig:
     config_path: Optional[Path]
     factory: FactorySettings
     tracker: TrackerConfig
     repos: Dict[str, RepoConfig] = field(default_factory=dict)
+    egm: EgmConfig = field(default_factory=EgmConfig)
 
     @property
     def resolved_state_dir(self) -> Path:
@@ -399,7 +464,22 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
             gh_hostname=repo_gh_host,
         )
 
-    return ForgeConfig(config_path=cfg_path, factory=factory, tracker=tracker, repos=repos)
+    e_raw = data.get("egm") if isinstance(data.get("egm"), dict) else {}
+    egm_mode = str(e_raw.get("mode") or "off").strip().lower()
+    if egm_mode not in ("off", "lean", "full"):
+        raise ValueError(f"Invalid egm.mode: {egm_mode!r} (expected 'off', 'lean', or 'full')")
+    raw_reviewers = _coerce_str_list(e_raw.get("reviewers"), DEFAULT_EGM_LEAN_REVIEWERS)
+    raw_spec_reviewers = _coerce_str_list(e_raw.get("spec_reviewers"), DEFAULT_EGM_SPEC_REVIEWERS)
+    egm = EgmConfig(
+        mode=egm_mode,
+        plugin_dir=str(e_raw["plugin_dir"]).strip() if e_raw.get("plugin_dir") and str(e_raw["plugin_dir"]).strip() else None,
+        reviewers=[normalize_egm_reviewer(r) for r in raw_reviewers],
+        spec_reviewers=[normalize_egm_reviewer(r) for r in raw_spec_reviewers],
+        drift_report=bool(e_raw.get("drift_report", False)),
+        max_review_cost_usd=max(0.1, float(e_raw.get("max_review_cost_usd", 2.0))),
+    )
+
+    return ForgeConfig(config_path=cfg_path, factory=factory, tracker=tracker, repos=repos, egm=egm)
 
 
 def build_sanitized_env(repo: RepoConfig, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:

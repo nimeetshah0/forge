@@ -24,6 +24,14 @@ status_cmd  = "my-tickets set-status {ticket_id} {status}"
 # Optional deterministic context hydration before planning (linked docs/logs/specs)
 hydrate_cmd = ""
 
+[egm]
+# off | lean (egm-draft template + parallel Goldfish + headless egm-resolve) | full (5-stage uninterrupted)
+mode = "lean"
+plugin_dir = ""  # optional; auto-detects installed google/elephant-goldfish-model plugin
+reviewers = ["codebase_details", "implementation_readiness", "design_critic"]
+spec_reviewers = ["codebase_details", "implementation_readiness"]
+drift_report = false  # optional post-PR check comparing PR diff against design.md
+
 [repos.backend]
 path = "../my-backend"
 base_branch = "main"

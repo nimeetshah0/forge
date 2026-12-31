@@ -16,6 +16,7 @@ from .config import (
     discover_verigate_bin,
     load_config,
 )
+from .egm import discover_egm_plugin_dir
 from .engine import ForgeEngine
 from .sandbox import SandboxManager
 from .store import ForgeStore
@@ -38,6 +39,14 @@ fetch_cmd = ""
 comment_cmd = ""
 status_cmd = ""
 hydrate_cmd = ""
+
+[egm]
+# off | lean (draft + parallel Goldfish + resolve) | full (5-stage uninterrupted)
+mode = "lean"
+plugin_dir = ""
+reviewers = ["codebase_details", "implementation_readiness", "design_critic"]
+spec_reviewers = ["codebase_details", "implementation_readiness"]
+drift_report = false
 
 [repos.app]
 path = "."
@@ -80,6 +89,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config) if args.config else None)
     if args.state_dir:
         cfg.factory.state_dir = args.state_dir
+    egm_dir = discover_egm_plugin_dir(cfg.egm.plugin_dir)
     payload: Dict[str, Any] = {
         "ok": True,
         "version": __version__,
@@ -90,6 +100,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "gh": discover_gh_bin(cfg.factory),
         "claude": discover_claude_bin(cfg.factory),
         "verigate": discover_verigate_bin(cfg.factory),
+        "egm": {
+            "mode": cfg.egm.mode,
+            "pluginDir": str(egm_dir) if egm_dir else None,
+            "reviewers": list(cfg.egm.reviewers),
+            "driftReport": cfg.egm.drift_report,
+        },
         "repos": sorted(cfg.repos.keys()),
     }
     if args.json:
@@ -103,6 +119,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"gh:       {payload['gh'] or 'not found'}")
         print(f"claude:   {payload['claude'] or 'not found'}")
         print(f"verigate: {payload['verigate'] or 'not found'}")
+        print(f"EGM:      mode={cfg.egm.mode} plugin={payload['egm']['pluginDir'] or 'built-in fallback'}")
         print(f"Repos:    {', '.join(payload['repos']) or '(none)'}")
     return 0
 
@@ -117,6 +134,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         auto_approve=args.auto_approve,
         answers=args.answers or "",
         skip_seal=args.skip_seal,
+        egm_mode=args.egm,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -261,6 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_run.add_argument("--auto-approve", action="store_true")
     c_run.add_argument("--answers", default=None)
     c_run.add_argument("--skip-seal", action="store_true")
+    c_run.add_argument("--egm", choices=("off", "lean", "full"), default=None, help="Override [egm].mode for this run.")
     c_run.add_argument("--json", action="store_true")
 
     c_app = sub.add_parser("approve", parents=[common], help="Approve plan/answers, seal holdouts, and execute PR DAG.")

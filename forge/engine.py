@@ -17,6 +17,12 @@ from .config import (
     discover_gh_bin,
     discover_verigate_bin,
 )
+from .egm import (
+    discover_egm_plugin_dir,
+    load_draft_template,
+    run_egm_drift_check,
+    run_egm_review_and_resolve,
+)
 from .git_ops import (
     branch_exists,
     commit_all,
@@ -137,6 +143,7 @@ def _format_pr_body(
     cost_usd: float,
     elapsed_sec: float,
     repair_passes: int,
+    drift_md: str = "",
 ) -> str:
     lines: List[str] = [
         f"## {plan.ticket_id} / {pr.id}: {pr.title}",
@@ -158,6 +165,8 @@ def _format_pr_body(
         lines.extend(["", "### Verified Majors (Surface for Reviewer)"])
         for m in majors:
             lines.append(f"- `{m.get('path', '?')}:{m.get('line', '?')}` — {m.get('summary', '')}")
+    if drift_md.strip():
+        lines.extend(["", "### Design Drift Check (EGM)", drift_md.strip()])
     if verigate_md:
         lines.extend(["", "<details><summary>Verigate Report</summary>", "", verigate_md, "", "</details>"])
     lines.extend(["", "_Opened automatically by `forge` as a Draft PR. Human review required before merge._"])
@@ -258,9 +267,14 @@ class ForgeEngine:
         auto_approve: bool = False,
         answers: str = "",
         skip_seal: bool = False,
+        egm_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not self.cfg.repos:
             raise ValueError("No [repos.<name>] configured in forge.toml.")
+
+        eff_egm_mode = (egm_mode or self.cfg.egm.mode or "off").strip().lower()
+        if eff_egm_mode not in ("off", "lean", "full"):
+            raise ValueError(f"Invalid egm mode: {eff_egm_mode!r} (expected 'off', 'lean', or 'full')")
 
         self.store.upsert_run(
             ticket_id,
@@ -281,6 +295,7 @@ class ForgeEngine:
         if spec_file is not None:
             spec_text = spec_file.read_text(encoding="utf-8")
 
+        claude_bin: Optional[str] = None
         if plan_file is not None:
             plan_data = json.loads(plan_file.read_text(encoding="utf-8"))
             plan = TicketPlan.from_dict(plan_data, fallback_ticket_id=ticket_id)
@@ -291,8 +306,26 @@ class ForgeEngine:
             first_repo = next(iter(self.cfg.repos.values()))
             extra_dirs = [r.path for r in list(self.cfg.repos.values())[1:] if r.path.is_dir()]
             env = build_sanitized_env(first_repo)
-            prompt = build_plan_prompt(ticket, self.cfg.repos, hydrated_context=hydrated, spec_text=spec_text)
-            self._say(ticket_id, f"Drafting multi-PR plan... (details: {rdir / 'plan.jsonl'})")
+            egm_template = ""
+            if eff_egm_mode != "off" and not spec_text.strip():
+                plugin_dir = discover_egm_plugin_dir(self.cfg.egm.plugin_dir)
+                egm_template = load_draft_template(plugin_dir)
+            prompt = build_plan_prompt(
+                ticket,
+                self.cfg.repos,
+                hydrated_context=hydrated,
+                spec_text=spec_text,
+                egm_template=egm_template,
+            )
+            if eff_egm_mode != "off":
+                msg = (
+                    f"Slicing existing spec into multi-PR plan... (details: {rdir / 'plan.jsonl'})"
+                    if spec_text.strip()
+                    else f"Drafting EGM design doc & multi-PR plan... (details: {rdir / 'plan.jsonl'})"
+                )
+            else:
+                msg = f"Drafting multi-PR plan... (details: {rdir / 'plan.jsonl'})"
+            self._say(ticket_id, msg)
             hr = run_claude_headless(
                 prompt,
                 first_repo.path,
@@ -332,6 +365,51 @@ class ForgeEngine:
             self._log(ticket_id, "plan", "error", err_msg)
             return {"ok": False, "ticketId": ticket_id, "status": "FAILED", "error": err_msg, "errors": errors}
 
+        egm_summary: Optional[Dict[str, Any]] = None
+        if plan_file is None and eff_egm_mode != "off" and claude_bin:
+            first_repo = next(iter(self.cfg.repos.values()))
+            egm_res = run_egm_review_and_resolve(
+                ticket_id=ticket_id,
+                plan=plan,
+                cfg=self.cfg,
+                claude_bin=claude_bin,
+                run_dir=rdir,
+                used_spec_file=bool(spec_text.strip()),
+                env=build_sanitized_env(first_repo),
+                mode_override=eff_egm_mode,
+                progress_fn=lambda m: self._say(ticket_id, m),
+            )
+            e_cost = float(egm_res.get("cost_usd") or 0.0)
+            plan_cost += e_cost
+            self.store.add_cost(ticket_id, None, e_cost)
+            plan = egm_res["plan"]
+            egm_summary = {
+                "mode": egm_res.get("mode"),
+                "pluginDir": egm_res.get("plugin_dir") or None,
+                "reviewCount": egm_res.get("review_count", 0),
+                "fixesApplied": egm_res.get("fixes_applied", 0),
+                "escalatedCount": egm_res.get("escalated_count", 0),
+                "contestedCount": egm_res.get("contested_count", 0),
+                "summaryPath": egm_res.get("summary_path"),
+                "resolvePath": egm_res.get("resolve_path"),
+                "costUsd": e_cost,
+                "warnings": egm_res.get("warnings") or [],
+            }
+            self._log(
+                ticket_id,
+                "egm_review",
+                "info",
+                f"EGM {eff_egm_mode}: {egm_summary['reviewCount']} review(s), "
+                f"{egm_summary['fixesApplied']} fix(es), {egm_summary['escalatedCount']} escalated, "
+                f"{egm_summary['contestedCount']} contested",
+                cost_usd=e_cost,
+            )
+            self._say(
+                ticket_id,
+                f"EGM {eff_egm_mode} complete: {egm_summary['fixesApplied']} fix(es), "
+                f"{egm_summary['escalatedCount']} escalated (${e_cost:.2f}, details: {egm_summary['resolvePath']})",
+            )
+
         plan_path = self._save_plan(ticket_id, plan)
         plan_md = _format_plan_markdown(plan)
         if not dry_run:
@@ -346,7 +424,7 @@ class ForgeEngine:
         )
 
         if dry_run or not auto_approve:
-            return {
+            result: Dict[str, Any] = {
                 "ok": True,
                 "ticketId": ticket_id,
                 "status": "PAUSED_APPROVAL",
@@ -356,6 +434,9 @@ class ForgeEngine:
                 "questions": plan.questions,
                 "costUsd": round(plan_cost, 4),
             }
+            if egm_summary is not None:
+                result["egm"] = egm_summary
+            return result
         return self.approve_ticket(ticket_id, answers=answers, skip_seal=skip_seal)
 
     # ------------------------------------------------------------------
@@ -867,9 +948,52 @@ class ForgeEngine:
                         break
                     self._say(pr.id, f"Repair {repairs_used}/{max_repairs} done (${rep_hr.cost_usd:.2f})")
 
-            # 3. Deterministic commit, push & Draft PR creation (remote ops run from repo_cfg.path)
+            # 3. Deterministic commit, optional EGM drift check, push & Draft PR creation (remote ops run from repo_cfg.path)
             if handle is not None:
                 commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
+
+            drift_md = ""
+            if (
+                self.cfg.egm.drift_report
+                and passed_all
+                and not delivery_only
+                and handle is not None
+                and claude_bin
+            ):
+                design_path = self.store.run_dir(ticket_id) / "design.md"
+                design_txt = (
+                    design_path.read_text(encoding="utf-8")
+                    if design_path.is_file()
+                    else (plan.design_markdown or "")
+                )
+                pr_diff = diff_summary(handle.worktree_path, base_branch, "HEAD", max_chars=14000)
+                if design_txt.strip() and pr_diff.strip():
+                    self._say(pr.id, f"Running EGM drift check... (details: {pr_dir / 'egm-drift.md'})")
+                    drift_res = run_egm_drift_check(
+                        plan=plan,
+                        pr=pr,
+                        design_md=design_txt,
+                        worktree_path=handle.worktree_path,
+                        base_branch=base_branch,
+                        diff_text=pr_diff,
+                        cfg=self.cfg,
+                        claude_bin=claude_bin,
+                        pr_dir=pr_dir,
+                        env=handle.env,
+                    )
+                    d_cost = float(drift_res.get("cost_usd") or 0.0)
+                    pr_cost += d_cost
+                    self.store.add_cost(ticket_id, pr.id, d_cost)
+                    drift_md = str(drift_res.get("report") or "")
+                    self._log(
+                        ticket_id,
+                        "egm_drift",
+                        "info",
+                        f"{pr.id} drift check: has_drift={drift_res.get('has_drift')}",
+                        pr_id=pr.id,
+                        cost_usd=d_cost,
+                    )
+
             ok_push, push_msg = push_branch(
                 repo_cfg.path,
                 branch_name,
@@ -902,6 +1026,7 @@ class ForgeEngine:
                     cost_usd=pr_cost,
                     elapsed_sec=elapsed,
                     repair_passes=repairs_used,
+                    drift_md=drift_md,
                 )
                 labels = ("needs-human",) if not passed_all else ()
                 pr_res = create_or_update_draft_pr(

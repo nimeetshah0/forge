@@ -7,6 +7,7 @@ Local, zero-infra, **1-ticket → multi-PR** software factory built on determini
 - **Deterministic rails around AI:** Python owns sandboxes (`git worktree` + per-slot DB setup/teardown), `autofix_cmd`, `lint_cmd`, `test_cmd`, Verigate verification, git commits, pushing, stacked Draft PRs, and hard retry caps (`max_repair_passes` + VRR-Stop).
 - **Isolated headless harness:** Runs `claude -p` with `--setting-sources ""`, `--strict-mcp-config` (empty MCP by default, or an optional scoped `mcp_config`), sanitized env vars, transcript logging, and cause-aware retries (`RATE_LIMITED`, `STALLED`, `CONTEXT_PRESSURE`, `COST_CAP`).
 - **Multi-PR stacking out of the box:** Parallel PRs run concurrently across local slots; dependent same-repo PRs stack immediately onto their parent branch, and `forge sync` rebases + re-targets PRs and re-anchors Verigate seals after squash-merges.
+- **EGM design + Goldfish review (`[egm]`):** Auto-drafts using `google/elephant-goldfish-model`'s design template (no brainstorm loop required), runs parallel isolated Goldfish (`codebase_details`, `implementation_readiness`, `design_critic`), resolves findings headlessly (`PROPOSE_FIX` / `CONTEST` / `ESCALATE` into approval questions), and supports `--spec design_draft.md` handoff from interactive `/egm-draft` plus optional post-PR `drift_report`.
 
 ## Quick Start
 
@@ -32,7 +33,7 @@ See [examples/forge.toml](examples/forge.toml) for a multi-repo Elixir/Phoenix +
 | --- | --- |
 | `forge init` | Create a starter `forge.toml` |
 | `forge doctor` | Check local binaries (`git`, `gh`, `claude`, `verigate`) and config |
-| `forge run <ticket-id>` | Intake ticket, draft PR DAG + status/enum edge-case questions, pause at `PAUSED_APPROVAL` |
+| `forge run <ticket-id> [--spec <doc>] [--egm off\|lean\|full]` | Intake ticket, draft EGM design doc & PR DAG (with Goldfish review + headless resolve), pause at `PAUSED_APPROVAL` |
 | `forge approve <ticket-id>` | Save answers, seal scoped Verigate holdouts, run PR DAG in parallel, open Draft PRs |
 | `forge resume <ticket-id>` | Re-queue blocked/failed PRs (delivery-only fast path if already verified) and continue from SQLite checkpoint |
 | `forge sync <ticket-id>` | Detect merged parents, rebase stacked child branches, re-target PR bases, rebase seals |

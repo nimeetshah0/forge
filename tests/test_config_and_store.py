@@ -29,6 +29,11 @@ class TestConfigAndStore(unittest.TestCase):
         self.assertEqual(cfg.factory.max_repair_passes, 2)
         self.assertEqual(sorted(cfg.repos.keys()), ["backend", "frontend"])
         self.assertTrue(cfg.repos["backend"].path.is_absolute())
+        self.assertEqual(cfg.egm.mode, "lean")
+        self.assertEqual(
+            cfg.egm.reviewers,
+            ["codebase_details", "implementation_readiness", "design_critic"],
+        )
 
     def test_build_sanitized_env_strips_secrets_and_claudecode(self) -> None:
         repo = RepoConfig(name="app", path=Path("."), strip_env=["PROD_*", "AWS_SECRET_*"])
@@ -150,6 +155,35 @@ gh_hostname = "ghe.example.com"
             self.assertEqual(cfg.repos["api"].gh_hostname, "github.com")
             self.assertEqual(cfg.repos["web"].gh_user, "custom-web-user")
             self.assertEqual(cfg.repos["web"].gh_hostname, "ghe.example.com")
+
+    def test_egm_config_aliases_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "forge.toml"
+            cfg_p.write_text(
+                """
+[egm]
+mode = "full"
+reviewers = ["egm-codebase-details", "egm-design", "egm-zoom-out"]
+spec_reviewers = ["egm-implementation-readiness"]
+drift_report = true
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_p)
+            self.assertEqual(cfg.egm.mode, "full")
+            self.assertEqual(cfg.egm.reviewers, ["codebase_details", "design_critic", "zoom_out"])
+            self.assertEqual(cfg.egm.spec_reviewers, ["implementation_readiness"])
+            self.assertTrue(cfg.egm.drift_report)
+
+            bad_mode = Path(tmp) / "bad_mode.toml"
+            bad_mode.write_text('[egm]\nmode = "bogus"\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(bad_mode)
+
+            bad_rev = Path(tmp) / "bad_rev.toml"
+            bad_rev.write_text('[egm]\nmode = "lean"\nreviewers = ["not-a-reviewer"]\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(bad_rev)
 
 
 if __name__ == "__main__":

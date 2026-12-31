@@ -184,6 +184,7 @@ def build_plan_prompt(
     repos: Dict[str, RepoConfig],
     hydrated_context: str = "",
     spec_text: str = "",
+    egm_template: str = "",
 ) -> str:
     repo_list = "\n".join(
         f"- `{name}`: path=`{r.path}`, base_branch=`{r.base_branch}`"
@@ -195,43 +196,60 @@ def build_plan_prompt(
         "Split the ticket into minimal, reviewable PRs in a valid DAG (`depends_on`).",
         "PRs in the same repo with a `depends_on` link will be **stacked immediately** as separate draft PRs.",
         "IMPORTANT: For every status/state/enum field touched by this feature, list **every value** (especially terminal states like `closed`, `canceled`, `archived`, `deleted`) and ask which values count in writes vs. reads/load.",
-        "",
-        "Return ONLY valid JSON matching this exact shape:",
-        "```json",
-        json.dumps(
-            {
-                "ticket_id": ticket.get("id", ""),
-                "title": ticket.get("title", ""),
-                "summary": "<1-2 sentence plan summary>",
-                "prs": [
-                    {
-                        "id": "pr-1",
-                        "repo": next(iter(repos.keys()), "backend"),
-                        "title": "<short PR title>",
-                        "summary": "<focused slice scope>",
-                        "depends_on": [],
-                        "scope_tag": "pr-1",
-                        "target_files": ["rel/path/to/file"],
-                        "acceptance_criteria": ["<concrete behavioral requirement>"],
-                    }
-                ],
-                "questions": [
-                    "<2-5 genuinely ambiguous edge-case or status-enum questions for human sign-off>"
-                ],
-                "design_markdown": "<concise technical design covering each PR>",
-            },
-            indent=2,
-        ),
-        "```",
-        "",
-        f"## Configured Repos\n{repo_list}",
-        "",
-        f"## Ticket `{ticket.get('id', '')}` — {ticket.get('title', '')}\n{ticket.get('body', '')}",
     ]
+    if egm_template.strip() and not spec_text.strip():
+        parts.extend(
+            [
+                "Structure `design_markdown` using the EGM Design Document Template below (Overview, The Problem, Goals, Non-Goals, Open Questions, Critical User Journeys, Technical Plan, Alternatives Considered, Non-Functional Requirements, Detailed Implementation Plan listing every target file marked `Create`/`Modify`/`Delete` with exact behavior/contracts, and Verification Plan).",
+                "Do NOT put implementation code blocks inside `design_markdown` — specify interfaces, schemas, contracts, and file boundaries only.",
+            ]
+        )
+    elif spec_text.strip():
+        parts.append(
+            "Treat `## Existing Spec / Design Doc` below as authoritative: preserve its architecture and decisions in `design_markdown` without contradicting them, and slice it cleanly into the PR DAG."
+        )
+    parts.extend(
+        [
+            "",
+            "Return ONLY valid JSON matching this exact shape:",
+            "```json",
+            json.dumps(
+                {
+                    "ticket_id": ticket.get("id", ""),
+                    "title": ticket.get("title", ""),
+                    "summary": "<1-2 sentence plan summary>",
+                    "prs": [
+                        {
+                            "id": "pr-1",
+                            "repo": next(iter(repos.keys()), "backend"),
+                            "title": "<short PR title>",
+                            "summary": "<focused slice scope>",
+                            "depends_on": [],
+                            "scope_tag": "pr-1",
+                            "target_files": ["rel/path/to/file"],
+                            "acceptance_criteria": ["<concrete behavioral requirement>"],
+                        }
+                    ],
+                    "questions": [
+                        "<2-5 genuinely ambiguous edge-case or status-enum questions for human sign-off>"
+                    ],
+                    "design_markdown": "<concise technical design covering each PR>",
+                },
+                indent=2,
+            ),
+            "```",
+            "",
+            f"## Configured Repos\n{repo_list}",
+            "",
+            f"## Ticket `{ticket.get('id', '')}` — {ticket.get('title', '')}\n{ticket.get('body', '')}",
+        ]
+    )
     if hydrated_context.strip():
         parts.extend(["", "## Hydrated Context", hydrated_context.strip()[:12000]])
     if spec_text.strip():
         parts.extend(["", "## Existing Spec / Design Doc", spec_text.strip()[:16000]])
+    elif egm_template.strip():
+        parts.extend(["", "## EGM Design Document Template", egm_template.strip()[:12000]])
     return "\n".join(parts)
 
 
@@ -250,6 +268,7 @@ def build_reconcile_plan_prompt(
             "Inspect the repository read-only as needed (do NOT edit any files).",
             "Rewrite `prs` and `design_markdown` so every PR's `title`, `summary`, `target_files`, `acceptance_criteria`, and `design_markdown` are 100% consistent with the Confirmed Human Decisions below.",
             "Remove or overwrite any draft assumption contradicted by the human decisions.",
+            "Preserve existing EGM section headings in `design_markdown`, remove answered items from `Open Questions`, and update `Detailed Implementation Plan` to match the confirmed decisions.",
             "If the human decisions expand scope (for example, adding a new UI tab or a batch presence endpoint), split or add stacked PRs keeping a valid acyclic DAG with at most 1 same-repo parent per PR.",
             "Specify exact module/function return-type contracts in `acceptance_criteria` so clean-room holdout tests and implementers agree on shapes (camelCase DTOs vs raw payloads, error codes, null/empty behavior).",
             "",
