@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import os
+import stat
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from forge.config import RepoConfig, build_sanitized_env, load_config, parse_toml
+from forge.config import RepoConfig, TrackerConfig, build_sanitized_env, load_config, parse_toml
 from forge.store import ForgeStore
+from forge.tracker import TrackerAdapter
 
 
 class TestConfigAndStore(unittest.TestCase):
@@ -70,6 +73,39 @@ class TestConfigAndStore(unittest.TestCase):
             self.assertAlmostEqual(store.get_run("T-42")["total_cost_usd"], 1.75)
             self.assertAlmostEqual(store.get_pr("T-42", "pr-1")["cost_usd"], 1.25)
             self.assertEqual(len(store.list_events("T-42")), 1)
+
+    def test_tracker_unwraps_nested_json_and_supports_body_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            out_log = d / "comment.txt"
+            cli_p = d / "fake_tracker"
+            cli_p.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "if sys.argv[1] == 'get':\n"
+                "    print(json.dumps({'task': {'id': sys.argv[2], 'name': 'Nested task', 'details': 'Check enum states', 'notes': ['n1']}}))\n"
+                "elif sys.argv[1] == 'note':\n"
+                f"    Path({str(out_log)!r}).write_text(sys.argv[3], encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            cli_p.chmod(cli_p.stat().st_mode | stat.S_IEXEC)
+            adapter = TrackerAdapter(
+                TrackerConfig(
+                    fetch_cmd=f"{cli_p} get {{ticket_id}}",
+                    comment_cmd=f"{cli_p} note {{ticket_id}} {{body}}",
+                )
+            )
+            ticket = adapter.fetch("ENG-7")
+            self.assertEqual(ticket["id"], "ENG-7")
+            self.assertEqual(ticket["title"], "Nested task")
+            self.assertEqual(ticket["body"], "Check enum states")
+            self.assertEqual(ticket["comments"], ["n1"])
+            self.assertIn("task", ticket["raw"])
+
+            ok, _ = adapter.comment("ENG-7", "line1\nline2 'quoted'")
+            self.assertTrue(ok)
+            self.assertEqual(out_log.read_text(encoding="utf-8"), "line1\nline2 'quoted'")
 
 
 if __name__ == "__main__":

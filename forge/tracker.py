@@ -56,10 +56,22 @@ class TrackerAdapter:
             try:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
-                    parsed.setdefault("id", ticket_id)
-                    parsed.setdefault("title", parsed.get("summary") or ticket_id)
-                    parsed.setdefault("body", parsed.get("description") or "")
-                    return parsed
+                    inner = next(
+                        (parsed[k] for k in ("task", "issue", "ticket", "data") if isinstance(parsed.get(k), dict)),
+                        parsed,
+                    )
+                    title = str(inner.get("title") or inner.get("summary") or inner.get("name") or ticket_id)
+                    body = str(inner.get("body") or inner.get("description") or inner.get("details") or "")
+                    if not body:
+                        body = json.dumps(parsed, indent=2)
+                    comments = inner.get("comments") or inner.get("notes") or parsed.get("comments") or []
+                    return {
+                        "id": str(inner.get("id") or inner.get("task_id") or ticket_id),
+                        "title": title,
+                        "body": body,
+                        "comments": comments if isinstance(comments, list) else [],
+                        "raw": parsed,
+                    }
             except json.JSONDecodeError:
                 pass
         return {"id": ticket_id, "title": ticket_id, "body": raw, "comments": []}
@@ -98,7 +110,7 @@ class TrackerAdapter:
                 fh.write(body)
             cmd = _render_cmd(
                 self.cfg.comment_cmd,
-                {"ticket_id": ticket_id, "body_file": str(tmp_path)},
+                {"ticket_id": ticket_id, "body_file": str(tmp_path), "body": body},
             )
             proc = subprocess.run(
                 cmd,
