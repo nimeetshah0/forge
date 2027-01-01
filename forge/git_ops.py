@@ -37,6 +37,29 @@ def get_origin_url(repo_path: Path) -> str:
     return out.strip() if rc == 0 else ""
 
 
+def parse_github_owner_repo(repo_path: Path) -> Optional[Tuple[str, str]]:
+    """Parse `(owner, repo)` from a GitHub HTTPS or SSH `origin` URL."""
+    url = get_origin_url(repo_path)
+    if not url:
+        return None
+    tail = url.rstrip("/")
+    if tail.endswith(".git"):
+        tail = tail[:-4]
+    if "://" in tail:
+        parts = tail.split("/", 3)
+        if len(parts) < 4:
+            return None
+        path_part = parts[3]
+    elif ":" in tail:
+        path_part = tail.split(":", 1)[1]
+    else:
+        return None
+    segs = [s for s in path_part.split("/") if s]
+    if len(segs) >= 2:
+        return segs[-2], segs[-1]
+    return None
+
+
 def branch_exists(repo_path: Path, branch: str) -> bool:
     rc, _, _ = _run_git(repo_path, "rev-parse", "--verify", f"refs/heads/{branch}")
     return rc == 0
@@ -433,6 +456,241 @@ def append_pr_body_marker(
         if rc != 0:
             return False, f"gh pr edit marker failed: {err or out}"
         return True, "marker appended"
+    finally:
+        if tmp_body is not None and tmp_body.exists():
+            try:
+                tmp_body.unlink()
+            except OSError:
+                pass
+
+
+def _parse_pr_owner_repo_from_url(url: str) -> Optional[Tuple[str, str]]:
+    if not url or "/pull/" not in url:
+        return None
+    prefix = url.split("/pull/", 1)[0].rstrip("/")
+    parts = [p for p in prefix.split("/") if p]
+    if len(parts) >= 2 and "://" in prefix:
+        return parts[-2], parts[-1]
+    return None
+
+
+def fetch_pr_watch_snapshot(
+    repo_path: Path,
+    gh_bin: Optional[str],
+    pr_number: int,
+    *,
+    owner_repo: Optional[Tuple[str, str]] = None,
+    gh_user: Optional[str] = None,
+    gh_hostname: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fetch PR state, issue comments, inline comments, thread flags, and required CI checks."""
+    if not gh_bin or not pr_number:
+        return {"ok": False, "error": "gh binary or pr_number missing"}
+
+    with _REMOTE_AUTH_LOCK:
+        ok_auth, auth_msg = switch_gh_auth(gh_bin, gh_user, gh_hostname=gh_hostname, cwd=repo_path)
+        if not ok_auth:
+            return {"ok": False, "error": auth_msg}
+
+        rc_vw, out_vw, err_vw = _run_gh(
+            repo_path,
+            gh_bin,
+            [
+                "pr", "view", str(pr_number), "--json",
+                "number,url,state,isDraft,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,author,comments",
+            ],
+            timeout=60,
+        )
+        if rc_vw != 0 or not out_vw.startswith("{"):
+            return {"ok": False, "error": f"gh pr view failed: {err_vw or out_vw}"}
+        try:
+            view = json.loads(out_vw)
+        except json.JSONDecodeError as exc:
+            return {"ok": False, "error": f"invalid gh pr view JSON: {exc}"}
+
+        pr_url = str(view.get("url") or "")
+        repo_pair = owner_repo or parse_github_owner_repo(repo_path) or _parse_pr_owner_repo_from_url(pr_url)
+
+        inline_comments: List[Dict[str, Any]] = []
+        resolved_ids: List[str] = []
+        outdated_ids: List[str] = []
+
+        if repo_pair is not None:
+            owner, repo_name = repo_pair
+            rc_ic, out_ic, _ = _run_gh(
+                repo_path,
+                gh_bin,
+                ["api", f"repos/{owner}/{repo_name}/pulls/{pr_number}/comments"],
+                timeout=60,
+            )
+            if rc_ic == 0 and out_ic.startswith("["):
+                try:
+                    raw_ic = json.loads(out_ic)
+                    if isinstance(raw_ic, list):
+                        inline_comments = [c for c in raw_ic if isinstance(c, dict)]
+                except json.JSONDecodeError:
+                    pass
+
+            gql_query = (
+                "query($owner:String!,$name:String!,$number:Int!){"
+                "repository(owner:$owner,name:$name){"
+                "pullRequest(number:$number){"
+                "reviewThreads(first:100){nodes{isResolved isOutdated comments(first:50){nodes{databaseId}}}}"
+                "}}}"
+            )
+            rc_gq, out_gq, _ = _run_gh(
+                repo_path,
+                gh_bin,
+                [
+                    "api", "graphql",
+                    "-f", f"owner={owner}",
+                    "-f", f"name={repo_name}",
+                    "-F", f"number={pr_number}",
+                    "-f", f"query={gql_query}",
+                ],
+                timeout=60,
+            )
+            if rc_gq == 0 and out_gq.startswith("{"):
+                try:
+                    gdata = json.loads(out_gq)
+                    threads = (
+                        ((gdata.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+                    ).get("reviewThreads", {}).get("nodes") or []
+                    for th in threads:
+                        if not isinstance(th, dict):
+                            continue
+                        is_res = bool(th.get("isResolved"))
+                        is_out = bool(th.get("isOutdated"))
+                        if not is_res and not is_out:
+                            continue
+                        for cnode in ((th.get("comments") or {}).get("nodes") or []):
+                            if isinstance(cnode, dict) and cnode.get("databaseId") is not None:
+                                cid = str(cnode["databaseId"])
+                                if is_res:
+                                    resolved_ids.append(cid)
+                                if is_out:
+                                    outdated_ids.append(cid)
+                except json.JSONDecodeError:
+                    pass
+
+        failed_checks: List[Dict[str, Any]] = []
+        pending_checks: List[Dict[str, Any]] = []
+        rc_ck, out_ck, _ = _run_gh(
+            repo_path,
+            gh_bin,
+            ["pr", "checks", str(pr_number), "--required", "--json", "name,state,bucket,link"],
+            timeout=60,
+        )
+        if rc_ck in (0, 1, 8) and out_ck.startswith("["):
+            try:
+                checks = json.loads(out_ck)
+                if isinstance(checks, list):
+                    for ck in checks:
+                        if not isinstance(ck, dict):
+                            continue
+                        bucket = str(ck.get("bucket") or "").lower()
+                        state = str(ck.get("state") or "").upper()
+                        if bucket == "fail" or state in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT"):
+                            failed_checks.append(ck)
+                        elif bucket == "pending" or state in ("PENDING", "IN_PROGRESS", "QUEUED", "WAITING"):
+                            pending_checks.append(ck)
+            except json.JSONDecodeError:
+                pass
+
+    author_obj = view.get("author")
+    author_login = str(author_obj.get("login") or "") if isinstance(author_obj, dict) else ""
+    issue_comments = [c for c in (view.get("comments") or []) if isinstance(c, dict)]
+
+    return {
+        "ok": True,
+        "error": "",
+        "number": int(view.get("number") or pr_number),
+        "url": pr_url,
+        "state": str(view.get("state") or "").upper(),
+        "isDraft": bool(view.get("isDraft")),
+        "headRefName": str(view.get("headRefName") or ""),
+        "headRefOid": str(view.get("headRefOid") or ""),
+        "baseRefName": str(view.get("baseRefName") or ""),
+        "mergeable": str(view.get("mergeable") or "").upper(),
+        "mergeStateStatus": str(view.get("mergeStateStatus") or "").upper(),
+        "author": author_login,
+        "ownerRepo": list(repo_pair) if repo_pair is not None else None,
+        "issueComments": issue_comments,
+        "inlineComments": inline_comments,
+        "resolvedCommentIds": sorted(set(resolved_ids)),
+        "outdatedCommentIds": sorted(set(outdated_ids)),
+        "failedRequiredChecks": failed_checks,
+        "pendingRequiredChecks": pending_checks,
+    }
+
+
+def reply_to_inline_comment(
+    repo_path: Path,
+    gh_bin: Optional[str],
+    pr_number: int,
+    comment_id: str,
+    body: str,
+    *,
+    owner_repo: Optional[Tuple[str, str]] = None,
+    gh_user: Optional[str] = None,
+    gh_hostname: Optional[str] = None,
+) -> Tuple[bool, str]:
+    if not gh_bin or not pr_number or not comment_id:
+        return False, "missing gh/pr_number/comment_id"
+    repo_pair = owner_repo or parse_github_owner_repo(repo_path)
+    if repo_pair is None:
+        return False, "could not resolve GitHub owner/repo for inline reply"
+    owner, repo_name = repo_pair
+    with _REMOTE_AUTH_LOCK:
+        ok_auth, auth_msg = switch_gh_auth(gh_bin, gh_user, gh_hostname=gh_hostname, cwd=repo_path)
+        if not ok_auth:
+            return False, auth_msg
+        rc, out, err = _run_gh(
+            repo_path,
+            gh_bin,
+            [
+                "api",
+                f"repos/{owner}/{repo_name}/pulls/{pr_number}/comments/{comment_id}/replies",
+                "-f",
+                f"body={body}",
+            ],
+            timeout=60,
+        )
+    if rc != 0:
+        return False, f"inline reply failed: {err or out}"
+    return True, "replied"
+
+
+def post_pr_comment(
+    repo_path: Path,
+    gh_bin: Optional[str],
+    pr_number: int,
+    body: str,
+    *,
+    gh_user: Optional[str] = None,
+    gh_hostname: Optional[str] = None,
+) -> Tuple[bool, str]:
+    if not gh_bin or not pr_number:
+        return False, "missing gh/pr_number"
+    tmp_body: Optional[Path] = None
+    try:
+        fd, raw_p = tempfile.mkstemp(prefix="forge-pr-comment-", suffix=".md")
+        tmp_body = Path(raw_p)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        with _REMOTE_AUTH_LOCK:
+            ok_auth, auth_msg = switch_gh_auth(gh_bin, gh_user, gh_hostname=gh_hostname, cwd=repo_path)
+            if not ok_auth:
+                return False, auth_msg
+            rc, out, err = _run_gh(
+                repo_path,
+                gh_bin,
+                ["pr", "comment", str(pr_number), "--body-file", str(tmp_body)],
+                timeout=60,
+            )
+        if rc != 0:
+            return False, f"gh pr comment failed: {err or out}"
+        return True, "commented"
     finally:
         if tmp_body is not None and tmp_body.exists():
             try:

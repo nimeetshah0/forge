@@ -50,6 +50,15 @@ notify_channel = "#code-reviews"
 # slack_webhook_url = "$SLACK_WEBHOOK_URL"
 notify_message = ":github: {repo_title}: <{pr_url}|{pr_title}>"
 
+[watch]
+# Zero-LLM PR poller + two-phase review comment handler (`forge watch <ticket-id>`)
+poll_interval_sec = 150
+max_cycles_per_pr = 5
+max_cost_per_pr_usd = 5.0
+handle_ci_failures = true
+auto_rebase_on_conflict = false
+auto_sync_on_merge = true
+
 [repos.backend]
 path = "../my-backend"
 base_branch = "main"

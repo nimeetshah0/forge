@@ -10,6 +10,7 @@ Local, zero-infra, **1-ticket → multi-PR** software factory built on determini
 - **EGM design + Goldfish review (`[egm]`):** Auto-drafts using `google/elephant-goldfish-model`'s design template (no brainstorm loop required), runs parallel isolated Goldfish (`codebase_details`, `implementation_readiness`, `design_critic`), resolves findings headlessly (`PROPOSE_FIX` / `CONTEST` / `ESCALATE` into approval questions), and supports `--spec design_draft.md` handoff from interactive `/egm-draft` plus optional post-PR `drift_report`.
 - **Post-implement polish (`[polish]`):** Runs a behavior-preserving Simplify pass and a read-only Over-Engineering review (+ safe cuts) before lint/tests/Verigate, so every simplification is automatically verified.
 - **Opt-in ready & review notification (`[delivery]`):** Defaults to Draft PRs; enable `mark_ready = true` plus `notify_cmd` or `slack_webhook_url` to mark passing PRs ready (`gh pr ready`), post once to a Slack/review channel (deduplicated via PR body marker), and control stacked children via `stack_policy = "all" | "root_only"`.
+- **PR watch & review-comment handling (`forge watch`):** Pure-Python polling (zero LLM cost when idle) with read-only comment triage, single-writer isolated fixes (pushed/replied only after lint & tests pass), duplicate/ack skipping, human escalations (`watch-escalations.md`), CI fixes, and auto-sync on merge. Never auto-merges.
 
 ## Quick Start
 
@@ -39,6 +40,7 @@ See [examples/forge.toml](examples/forge.toml) for a multi-repo Elixir/Phoenix +
 | `forge approve <ticket-id>` | Save answers, seal scoped Verigate holdouts, run PR DAG in parallel, open Draft PRs |
 | `forge resume <ticket-id>` | Re-queue blocked/failed PRs (delivery-only fast path if already verified) and continue from SQLite checkpoint |
 | `forge sync <ticket-id>` | Detect merged parents, rebase stacked child branches, re-target PR bases, rebase seals |
+| `forge watch <ticket-id> [--once]` | Watch open PRs for review comments, CI failures, and merges (auto-syncs stacked children) |
 | `forge status [ticket-id]` | Show run/PR status, cost, verdicts, and active slots |
 | `forge logs <ticket-id>` | Show event log timeline |
 | `forge clean [--force]` | Sweep orphan worktrees, test DBs, and stale slot rows |

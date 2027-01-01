@@ -98,6 +98,26 @@ class ForgeStore:
                         cost_usd REAL NOT NULL DEFAULT 0.0,
                         created_at TEXT NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS handled_comments (
+                        ticket_id TEXT NOT NULL,
+                        pr_id TEXT NOT NULL,
+                        comment_key TEXT NOT NULL,
+                        finding_key TEXT NOT NULL DEFAULT '',
+                        verdict TEXT NOT NULL,
+                        reply_detail TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (ticket_id, pr_id, comment_key)
+                    );
+                    CREATE TABLE IF NOT EXISTS pr_watch_state (
+                        ticket_id TEXT NOT NULL,
+                        pr_id TEXT NOT NULL,
+                        llm_cycles INTEGER NOT NULL DEFAULT 0,
+                        watch_cost_usd REAL NOT NULL DEFAULT 0.0,
+                        last_ci_fingerprint TEXT NOT NULL DEFAULT '',
+                        last_head_sha TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (ticket_id, pr_id)
+                    );
                     """
                 )
                 conn.commit()
@@ -427,5 +447,169 @@ class ForgeStore:
                     (ticket_id, int(limit)),
                 ).fetchall()
                 return [dict(r) for r in reversed(rows)]
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # Watch state & deduplicated review-comment tracking
+    # ------------------------------------------------------------------
+
+    def is_comment_handled(
+        self,
+        ticket_id: str,
+        pr_id: str,
+        comment_key: str,
+        finding_key: str = "",
+    ) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM handled_comments WHERE ticket_id = ? AND pr_id = ? AND comment_key = ? LIMIT 1",
+                    (ticket_id, pr_id, str(comment_key)),
+                ).fetchone()
+                if row is not None:
+                    return True
+                if finding_key:
+                    row2 = conn.execute(
+                        "SELECT 1 FROM handled_comments WHERE ticket_id = ? AND pr_id = ? AND finding_key = ? LIMIT 1",
+                        (ticket_id, pr_id, str(finding_key)),
+                    ).fetchone()
+                    if row2 is not None:
+                        return True
+                return False
+            finally:
+                conn.close()
+
+    def mark_comment_handled(
+        self,
+        ticket_id: str,
+        pr_id: str,
+        comment_key: str,
+        *,
+        finding_key: str = "",
+        verdict: str = "HANDLED",
+        reply_detail: str = "",
+    ) -> None:
+        now = _utc_now()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO handled_comments
+                        (ticket_id, pr_id, comment_key, finding_key, verdict, reply_detail, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ticket_id,
+                        pr_id,
+                        str(comment_key),
+                        str(finding_key or ""),
+                        str(verdict),
+                        str(reply_detail or "")[:1000],
+                        now,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def list_handled_comments(self, ticket_id: str, pr_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM handled_comments WHERE ticket_id = ? AND pr_id = ? ORDER BY created_at ASC",
+                    (ticket_id, pr_id),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def get_watch_state(self, ticket_id: str, pr_id: str) -> Dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM pr_watch_state WHERE ticket_id = ? AND pr_id = ?",
+                    (ticket_id, pr_id),
+                ).fetchone()
+                if row is not None:
+                    return dict(row)
+                return {
+                    "ticket_id": ticket_id,
+                    "pr_id": pr_id,
+                    "llm_cycles": 0,
+                    "watch_cost_usd": 0.0,
+                    "last_ci_fingerprint": "",
+                    "last_head_sha": "",
+                    "updated_at": "",
+                }
+            finally:
+                conn.close()
+
+    def update_watch_state(
+        self,
+        ticket_id: str,
+        pr_id: str,
+        *,
+        add_cycles: int = 0,
+        add_cost_usd: float = 0.0,
+        last_ci_fingerprint: Optional[str] = None,
+        last_head_sha: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        now = _utc_now()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "SELECT * FROM pr_watch_state WHERE ticket_id = ? AND pr_id = ?",
+                    (ticket_id, pr_id),
+                ).fetchone()
+                if cur is None:
+                    conn.execute(
+                        """
+                        INSERT INTO pr_watch_state
+                            (ticket_id, pr_id, llm_cycles, watch_cost_usd, last_ci_fingerprint, last_head_sha, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ticket_id,
+                            pr_id,
+                            max(0, int(add_cycles)),
+                            max(0.0, float(add_cost_usd)),
+                            last_ci_fingerprint or "",
+                            last_head_sha or "",
+                            now,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE pr_watch_state
+                        SET llm_cycles = llm_cycles + ?,
+                            watch_cost_usd = watch_cost_usd + ?,
+                            last_ci_fingerprint = COALESCE(?, last_ci_fingerprint),
+                            last_head_sha = COALESCE(?, last_head_sha),
+                            updated_at = ?
+                        WHERE ticket_id = ? AND pr_id = ?
+                        """,
+                        (
+                            int(add_cycles),
+                            float(add_cost_usd),
+                            last_ci_fingerprint,
+                            last_head_sha,
+                            now,
+                            ticket_id,
+                            pr_id,
+                        ),
+                    )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM pr_watch_state WHERE ticket_id = ? AND pr_id = ?",
+                    (ticket_id, pr_id),
+                ).fetchone()
+                return dict(row) if row is not None else {}
             finally:
                 conn.close()

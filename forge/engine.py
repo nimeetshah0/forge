@@ -1359,3 +1359,21 @@ class ForgeEngine:
             self._log(ticket_id, "sync", "info", f"{pr.id} rebased onto {repo_cfg.base_branch} ({rb_msg})", pr_id=pr.id)
 
         return {"ok": True, "ticketId": ticket_id, "actions": actions}
+
+    def watch_ticket(
+        self,
+        ticket_id: str,
+        *,
+        once: bool = False,
+        interval_sec: Optional[int] = None,
+        max_polls: int = 0,
+    ) -> Dict[str, Any]:
+        from .watcher import watch_ticket_loop
+
+        return watch_ticket_loop(
+            self,
+            ticket_id,
+            once=once,
+            interval_sec=interval_sec,
+            max_polls=max_polls,
+        )

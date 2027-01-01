@@ -166,6 +166,18 @@ class DeliveryConfig:
 
 
 @dataclass
+class WatchConfig:
+    poll_interval_sec: int = 150
+    max_cycles_per_pr: int = 5
+    max_cost_per_pr_usd: float = 5.0
+    handle_ci_failures: bool = True
+    auto_rebase_on_conflict: bool = False
+    auto_sync_on_merge: bool = True
+    ignore_authors: List[str] = field(default_factory=list)
+    ignore_body_prefixes: List[str] = field(default_factory=list)
+
+
+@dataclass
 class ForgeConfig:
     config_path: Optional[Path]
     factory: FactorySettings
@@ -174,6 +186,7 @@ class ForgeConfig:
     egm: EgmConfig = field(default_factory=EgmConfig)
     polish: PolishConfig = field(default_factory=PolishConfig)
     delivery: DeliveryConfig = field(default_factory=DeliveryConfig)
+    watch: WatchConfig = field(default_factory=WatchConfig)
 
     @property
     def resolved_state_dir(self) -> Path:
@@ -549,6 +562,18 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         max_cost_usd=max(0.1, float(p_raw.get("max_cost_usd", 1.5))),
     )
 
+    w_raw = data.get("watch") if isinstance(data.get("watch"), dict) else {}
+    watch = WatchConfig(
+        poll_interval_sec=max(5, int(w_raw.get("poll_interval_sec", 150))),
+        max_cycles_per_pr=max(1, int(w_raw.get("max_cycles_per_pr", 5))),
+        max_cost_per_pr_usd=max(0.0, float(w_raw.get("max_cost_per_pr_usd", 5.0))),
+        handle_ci_failures=bool(w_raw.get("handle_ci_failures", True)),
+        auto_rebase_on_conflict=bool(w_raw.get("auto_rebase_on_conflict", False)),
+        auto_sync_on_merge=bool(w_raw.get("auto_sync_on_merge", True)),
+        ignore_authors=_coerce_str_list(w_raw.get("ignore_authors"), ()),
+        ignore_body_prefixes=_coerce_str_list(w_raw.get("ignore_body_prefixes"), ()),
+    )
+
     return ForgeConfig(
         config_path=cfg_path,
         factory=factory,
@@ -557,6 +582,7 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         egm=egm,
         polish=polish,
         delivery=delivery,
+        watch=watch,
     )
 
 

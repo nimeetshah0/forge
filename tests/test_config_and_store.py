@@ -281,6 +281,46 @@ notify_channel = "#web-reviews"
             with self.assertRaises(ValueError):
                 load_config(bad_p)
 
+    def test_watch_config_and_store_dedupe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "forge.toml"
+            cfg_p.write_text(
+                """
+[watch]
+poll_interval_sec = 90
+max_cycles_per_pr = 3
+max_cost_per_pr_usd = 2.5
+handle_ci_failures = false
+auto_rebase_on_conflict = true
+auto_sync_on_merge = true
+ignore_authors = ["dependabot[bot]"]
+ignore_body_prefixes = ["<!-- bot-summary -->"]
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_p)
+            self.assertEqual(cfg.watch.poll_interval_sec, 90)
+            self.assertEqual(cfg.watch.max_cycles_per_pr, 3)
+            self.assertAlmostEqual(cfg.watch.max_cost_per_pr_usd, 2.5)
+            self.assertFalse(cfg.watch.handle_ci_failures)
+            self.assertTrue(cfg.watch.auto_rebase_on_conflict)
+            self.assertEqual(cfg.watch.ignore_authors, ["dependabot[bot]"])
+
+            store = ForgeStore(Path(tmp) / "state")
+            self.assertFalse(store.is_comment_handled("T-1", "pr-1", "inline:10", "bob:a.py:1:fix"))
+            store.mark_comment_handled("T-1", "pr-1", "inline:10", finding_key="bob:a.py:1:fix", verdict="FIX", reply_detail="done")
+            # Matches exact comment_key AND semantic finding_key
+            self.assertTrue(store.is_comment_handled("T-1", "pr-1", "inline:10"))
+            self.assertTrue(store.is_comment_handled("T-1", "pr-1", "inline:99", "bob:a.py:1:fix"))
+            self.assertEqual(len(store.list_handled_comments("T-1", "pr-1")), 1)
+
+            st0 = store.get_watch_state("T-1", "pr-1")
+            self.assertEqual(st0["llm_cycles"], 0)
+            st1 = store.update_watch_state("T-1", "pr-1", add_cycles=1, add_cost_usd=0.4, last_ci_fingerprint="abc:ci")
+            self.assertEqual(st1["llm_cycles"], 1)
+            self.assertAlmostEqual(st1["watch_cost_usd"], 0.4)
+            self.assertEqual(st1["last_ci_fingerprint"], "abc:ci")
+
 
 if __name__ == "__main__":
     unittest.main()

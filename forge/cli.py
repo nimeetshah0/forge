@@ -66,6 +66,15 @@ notify_channel = ""
 # slack_webhook_url = "$SLACK_WEBHOOK_URL"
 notify_message = ":github: {repo_title}: <{pr_url}|{pr_title}>"
 
+[watch]
+# Zero-LLM PR poller + two-phase review comment handler (`forge watch <ticket-id>`)
+poll_interval_sec = 150
+max_cycles_per_pr = 5
+max_cost_per_pr_usd = 5.0
+handle_ci_failures = true
+auto_rebase_on_conflict = false
+auto_sync_on_merge = true
+
 [repos.app]
 path = "."
 base_branch = "main"
@@ -134,6 +143,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "stackPolicy": cfg.delivery.stack_policy,
             "notifyChannel": cfg.delivery.notify_channel or None,
             "hasNotifier": bool(cfg.delivery.notify_cmd or cfg.delivery.slack_webhook_url),
+        },
+        "watch": {
+            "pollIntervalSec": cfg.watch.poll_interval_sec,
+            "maxCyclesPerPr": cfg.watch.max_cycles_per_pr,
+            "maxCostPerPrUsd": cfg.watch.max_cost_per_pr_usd,
+            "handleCiFailures": cfg.watch.handle_ci_failures,
+            "autoSyncOnMerge": cfg.watch.auto_sync_on_merge,
         },
         "repos": sorted(cfg.repos.keys()),
     }
@@ -243,6 +259,27 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             print(f"[forge] {args.ticket_id}: nothing to sync.")
         for a in acts:
             print(f"- {a['pr_id']}: {a['action']} {a.get('detail', '')}".strip())
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    res = eng.watch_ticket(
+        args.ticket_id,
+        once=args.once,
+        interval_sec=args.interval,
+        max_polls=args.max_polls,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("error"):
+        print(f"forge watch: error: {res['error']}", file=sys.stderr)
+    else:
+        print(
+            f"[forge] {args.ticket_id}: watch finished (polls={res.get('polls', 1)}, "
+            f"open={res.get('openPrs', 0)}, actions={len(res.get('actions') or [])}, "
+            f"escalations={len(res.get('escalations') or [])}, cost=${float(res.get('costUsd') or 0.0):.2f})"
+        )
     return 0 if res.get("ok") else 1
 
 
@@ -358,6 +395,13 @@ def build_parser() -> argparse.ArgumentParser:
     c_sync.add_argument("--notify-channel", default=None, help="Override [delivery].notify_channel for review notifications.")
     c_sync.add_argument("--json", action="store_true")
 
+    c_wat = sub.add_parser("watch", parents=[common], help="Watch open PRs for review comments, CI failures, and merges.")
+    c_wat.add_argument("ticket_id")
+    c_wat.add_argument("--once", action="store_true", help="Run a single poll cycle and exit.")
+    c_wat.add_argument("--interval", type=int, default=None, help="Override [watch].poll_interval_sec.")
+    c_wat.add_argument("--max-polls", type=int, default=0, help="Stop after N polls (0 = until all PRs merge/close).")
+    c_wat.add_argument("--json", action="store_true")
+
     c_st = sub.add_parser("status", parents=[common], help="Show status of all runs or a single ticket.")
     c_st.add_argument("ticket_id", nargs="?", default=None)
     c_st.add_argument("--json", action="store_true")
@@ -389,6 +433,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_resume(args)
     if args.command == "sync":
         return _cmd_sync(args)
+    if args.command == "watch":
+        return _cmd_watch(args)
     if args.command == "status":
         return _cmd_status(args)
     if args.command == "logs":
