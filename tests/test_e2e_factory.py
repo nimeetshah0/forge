@@ -545,6 +545,10 @@ branch_prefix = "dev"
             # Seed fake seal status file so approve_ticket sees has_seal=True for pr-1
             rdir = store.run_dir("TICKET-900")
             r_exec = eng.approve_ticket("TICKET-900", answers="Add batch endpoint and split into 2 PRs", skip_seal=True)
+            # Scope expanded 1 -> 2 PRs, so approve pauses once for confirmation before sealing
+            self.assertTrue(r_exec["ok"], r_exec)
+            self.assertEqual(r_exec["status"], "PAUSED_APPROVAL")
+            self.assertTrue(r_exec["scopeChanged"])
             # Re-verify reconciled plan.json and SQLite rows
             saved_plan = json.loads((rdir / "plan.json").read_text(encoding="utf-8"))
             self.assertEqual(len(saved_plan["prs"]), 2)

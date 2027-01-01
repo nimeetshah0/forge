@@ -431,7 +431,9 @@ def _run_fix_and_validate(
             repo_cfg,
             branch_name,
             base_branch,
-            on_output=engine._stream_cb(pr.id, f"{stage_label}:setup"),
+            on_output=engine._stream_cb(
+                pr.id, f"{stage_label}:setup", ticket_id=ticket_id, pr_id=pr.id, live_only_when_quiet=False
+            ),
         )
         hr = run_claude_headless(
             prompt,
@@ -448,7 +450,7 @@ def _run_fix_and_validate(
             env=handle.env,
             transcript_path=transcript_path,
             max_rate_limit_sleep_sec=engine.cfg.factory.max_rate_limit_sleep_sec,
-            on_event=engine._stream_cb(pr.id, stage_label),
+            on_event=engine._stream_cb(pr.id, stage_label, ticket_id=ticket_id, pr_id=pr.id),
         )
         if not hr.ok:
             return {"ok": False, "pushed": False, "cost_usd": hr.cost_usd, "error": f"fix failed ({hr.failure_kind}): {hr.failure_message}"}
@@ -458,7 +460,9 @@ def _run_fix_and_validate(
                 repo_cfg.autofix_cmd,
                 handle,
                 timeout=180,
-                on_output=engine._stream_cb(pr.id, f"{stage_label}:autofix"),
+                on_output=engine._stream_cb(
+                    pr.id, f"{stage_label}:autofix", ticket_id=ticket_id, pr_id=pr.id, live_only_when_quiet=False
+                ),
             )
         committed, sha = commit_all(handle.worktree_path, commit_msg)
 
@@ -468,7 +472,9 @@ def _run_fix_and_validate(
                 repo_cfg.lint_cmd,
                 handle,
                 timeout=300,
-                on_output=engine._stream_cb(pr.id, f"{stage_label}:lint"),
+                on_output=engine._stream_cb(
+                    pr.id, f"{stage_label}:lint", ticket_id=ticket_id, pr_id=pr.id, live_only_when_quiet=False
+                ),
             )
         test_rc, test_out = 0, ""
         if repo_cfg.test_cmd.strip():
@@ -476,7 +482,9 @@ def _run_fix_and_validate(
                 repo_cfg.test_cmd,
                 handle,
                 timeout=600,
-                on_output=engine._stream_cb(pr.id, f"{stage_label}:test"),
+                on_output=engine._stream_cb(
+                    pr.id, f"{stage_label}:test", ticket_id=ticket_id, pr_id=pr.id, live_only_when_quiet=False
+                ),
             )
 
         if lint_rc != 0 or test_rc != 0:
@@ -657,7 +665,9 @@ def watch_ticket_once(engine: Any, ticket_id: str) -> Dict[str, Any]:
                     env=build_sanitized_env(repo_cfg),
                     transcript_path=pr_dir / f"watch-triage-{cycle_num}.jsonl",
                     max_rate_limit_sleep_sec=engine.cfg.factory.max_rate_limit_sleep_sec,
-                    on_event=engine._stream_cb(pr_id, f"watch-triage-{cycle_num}"),
+                    on_event=engine._stream_cb(
+                        pr_id, f"watch-triage-{cycle_num}", ticket_id=ticket_id, pr_id=pr_id
+                    ),
                 )
                 cycle_cost += tri_hr.cost_usd
                 engine.store.add_cost(ticket_id, pr_id, tri_hr.cost_usd)

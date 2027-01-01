@@ -13,6 +13,8 @@ context_limit_tokens = 160000
 max_rate_limit_sleep_sec = 900
 # Branch prefix for created PR branches (e.g. "your-initials" -> your-initials/<ticket>-pr-1)
 branch_prefix = "forge"
+# Stream live agent tool calls and hook output (also available via -v / --verbose)
+verbose = false
 # Optional scoped MCP config (defaults to empty so personal MCPs never leak into runs)
 # mcp_config = "/path/to/scoped-mcp.json"
 allowed_tools = ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
@@ -29,6 +31,8 @@ hydrate_cmd = ""
 [egm]
 # off | lean (egm-draft template + parallel Goldfish + headless egm-resolve) | full (5-stage uninterrupted)
 mode = "lean"
+# auto (clarity gate triggers egm-draft on vague tickets) | always | off
+auto_draft = "auto"
 plugin_dir = ""  # optional; auto-detects installed google/elephant-goldfish-model plugin
 reviewers = ["codebase_details", "implementation_readiness", "design_critic"]
 spec_reviewers = ["codebase_details", "implementation_readiness"]

@@ -140,6 +140,7 @@ class RepoConfig:
 @dataclass
 class EgmConfig:
     mode: str = "off"
+    auto_draft: str = "off"
     plugin_dir: Optional[str] = None
     reviewers: List[str] = field(default_factory=lambda: list(DEFAULT_EGM_LEAN_REVIEWERS))
     spec_reviewers: List[str] = field(default_factory=lambda: list(DEFAULT_EGM_SPEC_REVIEWERS))
@@ -545,10 +546,14 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
     egm_mode = str(e_raw.get("mode") or "off").strip().lower()
     if egm_mode not in ("off", "lean", "full"):
         raise ValueError(f"Invalid egm.mode: {egm_mode!r} (expected 'off', 'lean', or 'full')")
+    auto_draft = str(e_raw.get("auto_draft") or "off").strip().lower()
+    if auto_draft not in ("auto", "always", "off"):
+        raise ValueError(f"Invalid egm.auto_draft: {auto_draft!r} (expected 'auto', 'always', or 'off')")
     raw_reviewers = _coerce_str_list(e_raw.get("reviewers"), DEFAULT_EGM_LEAN_REVIEWERS)
     raw_spec_reviewers = _coerce_str_list(e_raw.get("spec_reviewers"), DEFAULT_EGM_SPEC_REVIEWERS)
     egm = EgmConfig(
         mode=egm_mode,
+        auto_draft=auto_draft,
         plugin_dir=str(e_raw["plugin_dir"]).strip() if e_raw.get("plugin_dir") and str(e_raw["plugin_dir"]).strip() else None,
         reviewers=[normalize_egm_reviewer(r) for r in raw_reviewers],
         spec_reviewers=[normalize_egm_reviewer(r) for r in raw_spec_reviewers],

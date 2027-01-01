@@ -16,6 +16,7 @@ from .config import (
     discover_verigate_bin,
     load_config,
 )
+from .draft import load_draft_state
 from .egm import discover_egm_plugin_dir
 from .engine import ForgeEngine
 from .sandbox import SandboxManager
@@ -47,6 +48,8 @@ hydrate_cmd = ""
 [egm]
 # off | lean (draft + parallel Goldfish + resolve) | full (5-stage uninterrupted)
 mode = "lean"
+# auto (clarity gate triggers egm-draft on vague tickets) | always | off
+auto_draft = "auto"
 plugin_dir = ""
 reviewers = ["codebase_details", "implementation_readiness", "design_critic"]
 spec_reviewers = ["codebase_details", "implementation_readiness"]
@@ -134,6 +137,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "verigate": discover_verigate_bin(cfg.factory),
         "egm": {
             "mode": cfg.egm.mode,
+            "autoDraft": cfg.egm.auto_draft,
             "pluginDir": str(egm_dir) if egm_dir else None,
             "reviewers": list(cfg.egm.reviewers),
             "driftReport": cfg.egm.drift_report,
@@ -169,7 +173,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"gh:       {payload['gh'] or 'not found'}")
         print(f"claude:   {payload['claude'] or 'not found'}")
         print(f"verigate: {payload['verigate'] or 'not found'}")
-        print(f"EGM:      mode={cfg.egm.mode} plugin={payload['egm']['pluginDir'] or 'built-in fallback'}")
+        print(f"EGM:      mode={cfg.egm.mode} auto_draft={cfg.egm.auto_draft} plugin={payload['egm']['pluginDir'] or 'built-in fallback'}")
         print(f"Polish:   simplify={cfg.polish.simplify} overengineering={cfg.polish.overengineering}")
         print(f"Delivery: mark_ready={cfg.delivery.mark_ready} stack_policy={cfg.delivery.stack_policy} channel={cfg.delivery.notify_channel or '-'}")
         print(f"Repos:    {', '.join(payload['repos']) or '(none)'}")
@@ -187,9 +191,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         answers=args.answers or "",
         skip_seal=args.skip_seal,
         egm_mode=args.egm,
+        draft=args.draft,
+        no_draft=args.no_draft,
     )
     if args.json:
         print(json.dumps(res, indent=2))
+    elif res.get("status") == "DRAFTING" and res.get("draftMarkdown"):
+        print(res["draftMarkdown"])
+        print(f"\nLogs: {eng.store.run_dir(args.ticket_id)}")
     elif res.get("planMarkdown"):
         print(res["planMarkdown"])
         print(f"\nPlan saved: {res.get('planPath')} | Logs: {eng.store.run_dir(args.ticket_id)}")
@@ -214,6 +223,32 @@ def _apply_delivery_overrides(eng: ForgeEngine, args: argparse.Namespace) -> Non
             rcfg.notify_channel = ch.strip()
 
 
+def _cmd_draft(args: argparse.Namespace) -> int:
+    eng = _make_engine(args)
+    res = eng.draft_ticket(
+        args.ticket_id,
+        approve=args.approve,
+        revise=args.revise or "",
+        choose=args.choose or "",
+        notes=args.notes or "",
+        notes_file=Path(args.notes_file).resolve() if args.notes_file else None,
+        finish=args.finish,
+        egm_mode=args.egm,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("draftMarkdown"):
+        print(res["draftMarkdown"])
+    elif res.get("planMarkdown"):
+        print(res["planMarkdown"])
+        print(f"\nPlan saved: {res.get('planPath')} | Logs: {eng.store.run_dir(args.ticket_id)}")
+        if res.get("status") == "PAUSED_APPROVAL":
+            print(f"[forge] Draft finalized. Run: forge approve {args.ticket_id} --answers \"...\"")
+    elif res.get("error"):
+        print(f"forge draft: error: {res['error']}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
 def _cmd_approve(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
     if args.no_polish:
@@ -226,9 +261,13 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         answers_file=Path(args.answers_file).resolve() if args.answers_file else None,
         skip_seal=args.skip_seal,
         no_reconcile=args.no_reconcile,
+        yes=args.yes,
     )
     if args.json:
         print(json.dumps(res, indent=2))
+    elif res.get("status") == "PAUSED_APPROVAL" and res.get("planMarkdown"):
+        print(res["planMarkdown"])
+        print(f"\n[forge] Scope changed after reconciliation. Confirm with: forge approve {args.ticket_id} --no-reconcile")
     elif res.get("summaryMarkdown"):
         print(res["summaryMarkdown"])
     elif res.get("error"):
@@ -296,12 +335,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(f"forge status: unknown ticket {args.ticket_id}", file=sys.stderr)
             return 1
         prs = eng.store.list_prs(args.ticket_id)
+        dstate = load_draft_state(eng.store.run_dir(args.ticket_id))
         payload = {"ok": True, "run": run_row, "prs": prs, "slots": eng.store.list_slots()}
+        if dstate is not None and run_row.get("status") == "DRAFTING":
+            payload["draftState"] = dstate.to_dict()
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
             print(f"{run_row['ticket_id']}: {run_row['status']} (${float(run_row['total_cost_usd'] or 0.0):.2f})")
             print(f"  Details: {eng.store.run_dir(args.ticket_id)}")
+            if dstate is not None and run_row.get("status") == "DRAFTING":
+                print(f"  Draft: section={dstate.current_section} decisions={len(dstate.decisions)} file={dstate.draft_path}")
             for p in prs:
                 print(
                     f"  - {p['pr_id']} [{p['repo_name']}] {p['status']} stage={p['stage']} "
@@ -376,7 +420,20 @@ def build_parser() -> argparse.ArgumentParser:
     c_run.add_argument("--answers", default=None)
     c_run.add_argument("--skip-seal", action="store_true")
     c_run.add_argument("--egm", choices=("off", "lean", "full"), default=None, help="Override [egm].mode for this run.")
+    c_run.add_argument("--draft", action="store_true", help="Force section-by-section egm-draft mode even if ticket looks clear.")
+    c_run.add_argument("--no-draft", action="store_true", help="Skip automatic vagueness clarity gate.")
     c_run.add_argument("--json", action="store_true")
+
+    c_drf = sub.add_parser("draft", parents=[common], help="Inspect, revise, approve, or finish an active egm-draft session.")
+    c_drf.add_argument("ticket_id")
+    c_drf.add_argument("--approve", action="store_true", help="Approve current section and advance (or finalize after implementation).")
+    c_drf.add_argument("--revise", default=None, help="Revision instructions for the active section.")
+    c_drf.add_argument("--choose", default=None, help="Selected option ID(s) for open Rule 13 decision(s), e.g. 'D1=2'.")
+    c_drf.add_argument("--notes", default=None, help="Additional author notes applied when advancing or revising.")
+    c_drf.add_argument("--notes-file", default=None, help="Path to markdown/text file with author notes.")
+    c_drf.add_argument("--finish", action="store_true", help="Draft remaining sections in one pass and finalize into plan.json.")
+    c_drf.add_argument("--egm", choices=("off", "lean", "full"), default=None, help="Override [egm].mode when finalizing.")
+    c_drf.add_argument("--json", action="store_true")
 
     c_app = sub.add_parser("approve", parents=[common], help="Approve plan/answers, seal holdouts, and execute PR DAG.")
     c_app.add_argument("ticket_id")
@@ -384,6 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_app.add_argument("--answers-file", default=None)
     c_app.add_argument("--skip-seal", action="store_true")
     c_app.add_argument("--no-reconcile", action="store_true", help="Skip rewriting plan.json from approval answers before sealing.")
+    c_app.add_argument("-y", "--yes", action="store_true", help="Proceed directly even if reconciliation changes PR count or leaves open questions.")
     c_app.add_argument("--no-polish", action="store_true", help="Skip post-implement simplify and over-engineering passes.")
     c_app.add_argument("--mark-ready", action="store_true", help="Mark passing PRs ready for review (overrides [delivery].mark_ready).")
     c_app.add_argument("--notify-channel", default=None, help="Override [delivery].notify_channel for review notifications.")
@@ -434,6 +492,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_doctor(args)
     if args.command == "run":
         return _cmd_run(args)
+    if args.command == "draft":
+        return _cmd_draft(args)
     if args.command == "approve":
         return _cmd_approve(args)
     if args.command == "resume":

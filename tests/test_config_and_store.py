@@ -342,6 +342,29 @@ ignore_body_prefixes = ["<!-- bot-summary -->"]
         ns_default = parser.parse_args(["resume", "T-1"])
         self.assertFalse(ns_default.verbose)
 
+    def test_auto_draft_config_and_draft_cli_flags(self) -> None:
+        from forge.cli import build_parser
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for val in ("auto", "always", "off"):
+                cfg_p = Path(tmp) / f"{val}.toml"
+                cfg_p.write_text(f'[egm]\nauto_draft = "{val}"\n', encoding="utf-8")
+                self.assertEqual(load_config(cfg_p).egm.auto_draft, val)
+
+            bad_p = Path(tmp) / "bad.toml"
+            bad_p.write_text('[egm]\nauto_draft = "maybe"\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(bad_p)
+
+        parser = build_parser()
+        ns_run = parser.parse_args(["run", "T-1", "--draft"])
+        self.assertTrue(ns_run.draft)
+        ns_drf = parser.parse_args(["draft", "T-1", "--approve", "--choose", "D1=2"])
+        self.assertTrue(ns_drf.approve)
+        self.assertEqual(ns_drf.choose, "D1=2")
+        ns_app = parser.parse_args(["approve", "T-1", "--yes"])
+        self.assertTrue(ns_app.yes)
+
 
 if __name__ == "__main__":
     unittest.main()

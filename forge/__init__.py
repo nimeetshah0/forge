@@ -1,3 +1,3 @@
 """Forge — local, zero-infra, multi-PR software factory."""
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"

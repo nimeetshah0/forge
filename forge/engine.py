@@ -17,6 +17,17 @@ from .config import (
     discover_gh_bin,
     discover_verigate_bin,
 )
+from .draft import (
+    DRAFT_SECTIONS,
+    DraftRound,
+    DraftState,
+    assess_ticket_clarity,
+    format_draft_gate_markdown,
+    load_draft_state,
+    next_section,
+    run_draft_section,
+    save_draft_state,
+)
 from .egm import (
     discover_egm_plugin_dir,
     load_draft_template,
@@ -187,6 +198,27 @@ def _branch_name_for(ticket_id: str, pr_id: str, *, prefix: Optional[str] = "for
     return f"{clean_prefix}/{slug}" if clean_prefix else slug
 
 
+def _classify_stream_kind(line: str) -> str:
+    s = (line or "").lstrip()
+    if s.startswith("-> "):
+        return "tool"
+    if s.startswith("<- "):
+        return "tool_result"
+    if s.startswith("thinking:"):
+        return "thinking"
+    if s.startswith("agent:"):
+        return "agent"
+    if s.startswith("done:"):
+        return "result"
+    if s.startswith("$ "):
+        return "hook_cmd"
+    if s.startswith("[stderr]"):
+        return "stderr"
+    if s.startswith("rate limited") or s.startswith("retry "):
+        return "retry"
+    return "output"
+
+
 class ForgeEngine:
     def __init__(
         self,
@@ -212,11 +244,67 @@ class ForgeEngine:
         with self._progress_lock:
             self._progress_fn(line)
 
-    def _stream_cb(self, prefix: str, stage_label: str = "") -> Optional[Callable[[str], None]]:
-        if not self.verbose or self._progress_fn is None:
+    def _emit_live(
+        self,
+        ticket_id: str,
+        *,
+        stage: str,
+        kind: str,
+        text: str,
+        pr_id: Optional[str] = None,
+        cost_usd: float = 0.0,
+        data: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if not ticket_id:
+            return
+        rec: Dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "ticket_id": ticket_id,
+            "pr_id": pr_id,
+            "stage": stage,
+            "kind": kind,
+            "text": text,
+            "cost_usd": round(float(cost_usd), 6),
+        }
+        if data is not None:
+            rec["data"] = data
+        try:
+            live_path = self.store.run_dir(ticket_id) / "live.jsonl"
+            with self._progress_lock:
+                with live_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec) + "\n")
+                    fh.flush()
+        except OSError:
+            pass
+
+    def _stream_cb(
+        self,
+        prefix: str,
+        stage_label: str = "",
+        *,
+        ticket_id: Optional[str] = None,
+        pr_id: Optional[str] = None,
+        live_only_when_quiet: bool = True,
+    ) -> Optional[Callable[[str], None]]:
+        want_terminal = bool(self.verbose and self._progress_fn is not None)
+        want_live = bool(ticket_id and (live_only_when_quiet or want_terminal))
+        if not want_terminal and not want_live:
             return None
         tag = f"{prefix}:{stage_label}" if stage_label else prefix
-        return lambda line: self._say(tag, f"  {line}")
+
+        def _cb(line: str) -> None:
+            if want_live and ticket_id:
+                self._emit_live(
+                    ticket_id,
+                    stage=stage_label or prefix,
+                    kind=_classify_stream_kind(line),
+                    text=line,
+                    pr_id=pr_id,
+                )
+            if want_terminal:
+                self._say(tag, f"  {line}")
+
+        return _cb
 
     def _log(
         self,
@@ -229,6 +317,7 @@ class ForgeEngine:
         cost_usd: float = 0.0,
     ) -> None:
         self.store.add_event(ticket_id, stage, kind, message, pr_id=pr_id, cost_usd=cost_usd)
+        self._emit_live(ticket_id, stage=stage, kind=kind, text=message, pr_id=pr_id, cost_usd=cost_usd)
 
     def _load_plan(self, ticket_id: str) -> Optional[TicketPlan]:
         run_row = self.store.get_run(ticket_id)
@@ -329,6 +418,8 @@ class ForgeEngine:
         answers: str = "",
         skip_seal: bool = False,
         egm_mode: Optional[str] = None,
+        draft: bool = False,
+        no_draft: bool = False,
     ) -> Dict[str, Any]:
         if not self.cfg.repos:
             raise ValueError("No [repos.<name>] configured in forge.toml.")
@@ -367,6 +458,96 @@ class ForgeEngine:
             first_repo = next(iter(self.cfg.repos.values()))
             extra_dirs = [r.path for r in list(self.cfg.repos.values())[1:] if r.path.is_dir()]
             env = build_sanitized_env(first_repo)
+
+            # Automatic vagueness detection -> enter section-by-section `egm-draft`
+            if spec_file is None and not auto_approve:
+                trigger_draft = False
+                clarity_gaps: List[str] = []
+                clarity_cost = 0.0
+                if draft:
+                    trigger_draft = True
+                    clarity_gaps = ["Explicit --draft requested."]
+                elif not no_draft and self.cfg.egm.auto_draft == "always":
+                    trigger_draft = True
+                    clarity_gaps = ["Configured [egm].auto_draft = 'always'."]
+                elif not no_draft and self.cfg.egm.auto_draft == "auto" and claude_bin:
+                    self._say(ticket_id, f"Checking ticket clarity... (details: {rdir / 'clarity.jsonl'})")
+                    cl_res = assess_ticket_clarity(
+                        ticket=ticket,
+                        repos=self.cfg.repos,
+                        hydrated_context=hydrated,
+                        cfg=self.cfg,
+                        claude_bin=claude_bin,
+                        run_dir=rdir,
+                        env=env,
+                        on_event=self._stream_cb(ticket_id, "clarity", ticket_id=ticket_id),
+                    )
+                    clarity_cost = float(cl_res.get("cost_usd") or 0.0)
+                    self.store.add_cost(ticket_id, None, clarity_cost)
+                    self._log(
+                        ticket_id,
+                        "clarity",
+                        "info",
+                        f"Clarity gate: {cl_res['clarity']} ({cl_res.get('rationale') or ''})",
+                        cost_usd=clarity_cost,
+                    )
+                    if cl_res.get("warning"):
+                        self._say(ticket_id, f"WARN {cl_res['warning']}")
+                    if cl_res["clarity"] == "VAGUE":
+                        trigger_draft = True
+                        clarity_gaps = list(cl_res.get("gaps") or []) + list(cl_res.get("architectural_forks") or [])
+
+                if trigger_draft and claude_bin:
+                    d_state = DraftState(
+                        ticket_id=ticket_id,
+                        ticket_title=str(ticket.get("title") or ticket_id),
+                        status="DRAFTING",
+                        current_section="overview",
+                        clarity_gaps=clarity_gaps,
+                        draft_path=str(rdir / "design_draft.md"),
+                        egm_mode=eff_egm_mode,
+                        dry_run=dry_run,
+                        total_cost_usd=clarity_cost,
+                    )
+                    self._say(ticket_id, f"Ticket needs alignment — starting egm-draft (section: overview)...")
+                    d_res = run_draft_section(
+                        state=d_state,
+                        ticket=ticket,
+                        repos=self.cfg.repos,
+                        section="overview",
+                        hydrated_context=hydrated,
+                        cfg=self.cfg,
+                        claude_bin=claude_bin,
+                        run_dir=rdir,
+                        env=env,
+                        on_event=self._stream_cb(ticket_id, "draft:overview", ticket_id=ticket_id),
+                    )
+                    d_cost = float(d_res.get("cost_usd") or 0.0)
+                    self.store.add_cost(ticket_id, None, d_cost)
+                    if not d_res["ok"]:
+                        err_msg = str(d_res.get("error") or "egm-draft failed")
+                        self.store.upsert_run(ticket_id, status="FAILED", error=err_msg)
+                        self._log(ticket_id, "draft", "error", err_msg, cost_usd=d_cost)
+                        return {"ok": False, "ticketId": ticket_id, "status": "FAILED", "error": err_msg}
+                    d_state.history.append(
+                        DraftRound(round_num=1, section="overview", action="initial", user_input="")
+                    )
+                    save_draft_state(rdir, d_state)
+                    self.store.upsert_run(ticket_id, status="DRAFTING", error="")
+                    self._log(ticket_id, "draft", "info", "Started egm-draft; paused at section 'overview'", cost_usd=d_cost)
+                    if not dry_run:
+                        self.tracker.set_status(ticket_id, "forge-drafting")
+                    return {
+                        "ok": True,
+                        "ticketId": ticket_id,
+                        "status": "DRAFTING",
+                        "section": d_state.current_section,
+                        "draftPath": d_state.draft_path,
+                        "draftState": d_state.to_dict(),
+                        "draftMarkdown": format_draft_gate_markdown(d_state),
+                        "costUsd": round(d_state.total_cost_usd, 4),
+                    }
+
             egm_template = ""
             if eff_egm_mode != "off" and not spec_text.strip():
                 plugin_dir = discover_egm_plugin_dir(self.cfg.egm.plugin_dir)
@@ -403,7 +584,7 @@ class ForgeEngine:
                 env=env,
                 transcript_path=rdir / "plan.jsonl",
                 max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
-                on_event=self._stream_cb(ticket_id, "plan"),
+                on_event=self._stream_cb(ticket_id, "plan", ticket_id=ticket_id),
             )
             plan_cost = hr.cost_usd
             self.store.add_cost(ticket_id, None, plan_cost)
@@ -440,7 +621,7 @@ class ForgeEngine:
                 env=build_sanitized_env(first_repo),
                 mode_override=eff_egm_mode,
                 progress_fn=lambda m: self._say(ticket_id, m),
-                on_event_factory=lambda lbl: self._stream_cb(ticket_id, f"egm:{lbl}"),
+                on_event_factory=lambda lbl: self._stream_cb(ticket_id, f"egm:{lbl}", ticket_id=ticket_id),
             )
             e_cost = float(egm_res.get("cost_usd") or 0.0)
             plan_cost += e_cost
@@ -503,6 +684,316 @@ class ForgeEngine:
         return self.approve_ticket(ticket_id, answers=answers, skip_seal=skip_seal)
 
     # ------------------------------------------------------------------
+    # Phase 1b: Section-by-section EGM Draft (`forge draft <ticket-id>`)
+    # ------------------------------------------------------------------
+
+    def _finalize_draft_to_plan(
+        self,
+        ticket_id: str,
+        state: DraftState,
+        ticket: Dict[str, Any],
+        hydrated: str,
+        *,
+        claude_bin: str,
+        egm_mode_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        rdir = self.store.run_dir(ticket_id)
+        draft_path = Path(state.draft_path) if state.draft_path else (rdir / "design_draft.md")
+        final_draft_md = draft_path.read_text(encoding="utf-8") if draft_path.is_file() else ""
+        if not final_draft_md.strip():
+            return {"ok": False, "ticketId": ticket_id, "status": "DRAFTING", "error": "design_draft.md is empty."}
+        (rdir / "design.md").write_text(final_draft_md.rstrip() + "\n", encoding="utf-8")
+
+        first_repo = next(iter(self.cfg.repos.values()))
+        extra_dirs = [r.path for r in list(self.cfg.repos.values())[1:] if r.path.is_dir()]
+        env = build_sanitized_env(first_repo)
+        eff_egm_mode = (egm_mode_override or state.egm_mode or self.cfg.egm.mode or "off").strip().lower()
+        if eff_egm_mode not in ("off", "lean", "full"):
+            eff_egm_mode = "lean"
+
+        self._say(ticket_id, f"Slicing approved draft into multi-PR plan... (details: {rdir / 'plan.jsonl'})")
+        prompt = build_plan_prompt(
+            ticket,
+            self.cfg.repos,
+            hydrated_context=hydrated,
+            spec_text=final_draft_md,
+            egm_template="",
+        )
+        hr = run_claude_headless(
+            prompt,
+            first_repo.path,
+            claude_bin=claude_bin,
+            model=self.cfg.factory.model,
+            allowed_tools=["Read", "Grep", "Glob"],
+            add_dirs=extra_dirs,
+            mcp_config=first_repo.mcp_config,
+            max_turns=min(self.cfg.factory.max_turns, 20),
+            max_cost_usd=self.cfg.factory.max_cost_per_pr_usd,
+            stall_timeout_sec=self.cfg.factory.stall_timeout_sec,
+            job_timeout_sec=min(self.cfg.factory.job_timeout_sec, 600),
+            context_limit_tokens=self.cfg.factory.context_limit_tokens,
+            env=env,
+            transcript_path=rdir / "plan.jsonl",
+            max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+            on_event=self._stream_cb(ticket_id, "plan", ticket_id=ticket_id),
+        )
+        plan_cost = hr.cost_usd
+        state.total_cost_usd = round(state.total_cost_usd + plan_cost, 6)
+        self.store.add_cost(ticket_id, None, plan_cost)
+        if not hr.ok:
+            err_msg = f"Planner failed after draft ({hr.failure_kind}): {hr.failure_message}"
+            self.store.upsert_run(ticket_id, status="FAILED", error=err_msg)
+            self._log(ticket_id, "plan", "error", err_msg, cost_usd=plan_cost)
+            return {"ok": False, "ticketId": ticket_id, "status": "FAILED", "error": err_msg}
+        parsed = extract_json_block(hr.text, expect="dict")
+        if not isinstance(parsed, dict):
+            err_msg = "Planner did not return valid JSON plan object after draft."
+            self.store.upsert_run(ticket_id, status="FAILED", error=err_msg)
+            self._log(ticket_id, "plan", "error", err_msg, cost_usd=plan_cost)
+            return {"ok": False, "ticketId": ticket_id, "status": "FAILED", "error": err_msg}
+        plan = TicketPlan.from_dict(parsed, fallback_ticket_id=ticket_id)
+        if not plan.design_markdown.strip():
+            plan.design_markdown = final_draft_md
+        errors = validate_plan(plan, self.cfg.repos)
+        if errors:
+            err_msg = "Invalid PR DAG: " + "; ".join(errors)
+            self.store.upsert_run(ticket_id, status="FAILED", error=err_msg)
+            self._log(ticket_id, "plan", "error", err_msg)
+            return {"ok": False, "ticketId": ticket_id, "status": "FAILED", "error": err_msg, "errors": errors}
+
+        egm_summary: Optional[Dict[str, Any]] = None
+        if eff_egm_mode != "off":
+            egm_res = run_egm_review_and_resolve(
+                ticket_id=ticket_id,
+                plan=plan,
+                cfg=self.cfg,
+                claude_bin=claude_bin,
+                run_dir=rdir,
+                used_spec_file=True,
+                env=env,
+                mode_override=eff_egm_mode,
+                progress_fn=lambda m: self._say(ticket_id, m),
+                on_event_factory=lambda lbl: self._stream_cb(ticket_id, f"egm:{lbl}", ticket_id=ticket_id),
+            )
+            e_cost = float(egm_res.get("cost_usd") or 0.0)
+            plan_cost += e_cost
+            state.total_cost_usd = round(state.total_cost_usd + e_cost, 6)
+            self.store.add_cost(ticket_id, None, e_cost)
+            plan = egm_res["plan"]
+            egm_summary = {
+                "mode": egm_res.get("mode"),
+                "pluginDir": egm_res.get("plugin_dir") or None,
+                "reviewCount": egm_res.get("review_count", 0),
+                "fixesApplied": egm_res.get("fixes_applied", 0),
+                "escalatedCount": egm_res.get("escalated_count", 0),
+                "contestedCount": egm_res.get("contested_count", 0),
+                "summaryPath": egm_res.get("summary_path"),
+                "resolvePath": egm_res.get("resolve_path"),
+                "costUsd": e_cost,
+                "warnings": egm_res.get("warnings") or [],
+            }
+            self._log(
+                ticket_id,
+                "egm_review",
+                "info",
+                f"EGM {eff_egm_mode}: {egm_summary['reviewCount']} review(s), "
+                f"{egm_summary['fixesApplied']} fix(es), {egm_summary['escalatedCount']} escalated",
+                cost_usd=e_cost,
+            )
+
+        state.status = "COMPLETED"
+        state.completed_sections = list(DRAFT_SECTIONS)
+        save_draft_state(rdir, state)
+        plan_path = self._save_plan(ticket_id, plan)
+        plan_md = _format_plan_markdown(plan)
+        if not state.dry_run:
+            self.tracker.comment(ticket_id, plan_md)
+            self.tracker.set_status(ticket_id, "forge-awaiting-approval")
+        self.store.upsert_run(ticket_id, status="PAUSED_APPROVAL", spec_path=str(rdir / "design.md"), error="")
+        self._log(ticket_id, "plan", "info", f"Finalized egm-draft into {len(plan.prs)}-PR plan; paused for approval")
+        self._say(ticket_id, f"Draft finalized into {len(plan.prs)}-PR plan — saved to {plan_path}")
+        res: Dict[str, Any] = {
+            "ok": True,
+            "ticketId": ticket_id,
+            "status": "PAUSED_APPROVAL",
+            "planPath": str(plan_path),
+            "planMarkdown": plan_md,
+            "prCount": len(plan.prs),
+            "questions": plan.questions,
+            "draftPath": state.draft_path,
+            "costUsd": round(state.total_cost_usd, 4),
+        }
+        if egm_summary is not None:
+            res["egm"] = egm_summary
+        return res
+
+    def draft_ticket(
+        self,
+        ticket_id: str,
+        *,
+        approve: bool = False,
+        revise: str = "",
+        choose: str = "",
+        notes: str = "",
+        notes_file: Optional[Path] = None,
+        finish: bool = False,
+        egm_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        rdir = self.store.run_dir(ticket_id)
+        state = load_draft_state(rdir)
+        if state is None:
+            return {"ok": False, "ticketId": ticket_id, "error": f"No active draft found for {ticket_id}."}
+
+        # Inspect mode
+        if not (approve or revise.strip() or choose.strip() or finish):
+            return {
+                "ok": True,
+                "ticketId": ticket_id,
+                "status": state.status,
+                "section": state.current_section,
+                "draftPath": state.draft_path,
+                "draftState": state.to_dict(),
+                "draftMarkdown": format_draft_gate_markdown(state),
+                "costUsd": round(state.total_cost_usd, 4),
+            }
+
+        if state.status == "COMPLETED":
+            return {"ok": False, "ticketId": ticket_id, "status": "COMPLETED", "error": f"Draft for {ticket_id} is already finalized."}
+
+        claude_bin = discover_claude_bin(self.cfg.factory)
+        if not claude_bin:
+            return {"ok": False, "ticketId": ticket_id, "error": "`claude` CLI not found."}
+
+        ticket_path = rdir / "ticket.json"
+        if ticket_path.is_file():
+            ticket = json.loads(ticket_path.read_text(encoding="utf-8"))
+        else:
+            ticket = self.tracker.fetch(ticket_id)
+        first_repo = next(iter(self.cfg.repos.values()))
+        env = build_sanitized_env(first_repo)
+        hydrated = self.tracker.hydrate(ticket_id, work_dir=first_repo.path)
+
+        feedback_parts: List[str] = []
+        if choose.strip():
+            feedback_parts.append(f"Selected option(s): {choose.strip()}")
+        if revise.strip():
+            feedback_parts.append(revise.strip())
+        if notes.strip():
+            feedback_parts.append(notes.strip())
+        if notes_file is not None and notes_file.is_file():
+            nf_txt = notes_file.read_text(encoding="utf-8").strip()
+            if nf_txt:
+                feedback_parts.append(nf_txt)
+        combined_feedback = "\n\n".join(feedback_parts).strip()
+
+        if finish:
+            state.history.append(
+                DraftRound(round_num=len(state.history) + 1, section=state.current_section, action="finish", user_input=combined_feedback)
+            )
+            self._say(ticket_id, f"Finishing remaining egm-draft sections from '{state.current_section}'...")
+            d_res = run_draft_section(
+                state=state,
+                ticket=ticket,
+                repos=self.cfg.repos,
+                section=state.current_section,
+                hydrated_context=hydrated,
+                cfg=self.cfg,
+                claude_bin=claude_bin,
+                run_dir=rdir,
+                env=env,
+                revision_feedback=combined_feedback,
+                finish_remaining=True,
+                on_event=self._stream_cb(ticket_id, "draft:finish", ticket_id=ticket_id),
+            )
+            d_cost = float(d_res.get("cost_usd") or 0.0)
+            self.store.add_cost(ticket_id, None, d_cost)
+            if not d_res["ok"]:
+                return {"ok": False, "ticketId": ticket_id, "status": "DRAFTING", "error": d_res.get("error")}
+            return self._finalize_draft_to_plan(
+                ticket_id, state, ticket, hydrated, claude_bin=claude_bin, egm_mode_override=egm_mode
+            )
+
+        if revise.strip() or (choose.strip() and not approve):
+            state.history.append(
+                DraftRound(round_num=len(state.history) + 1, section=state.current_section, action="revise", user_input=combined_feedback)
+            )
+            self._say(ticket_id, f"Revising egm-draft section '{state.current_section}'...")
+            d_res = run_draft_section(
+                state=state,
+                ticket=ticket,
+                repos=self.cfg.repos,
+                section=state.current_section,
+                hydrated_context=hydrated,
+                cfg=self.cfg,
+                claude_bin=claude_bin,
+                run_dir=rdir,
+                env=env,
+                revision_feedback=combined_feedback,
+                on_event=self._stream_cb(ticket_id, f"draft:{state.current_section}", ticket_id=ticket_id),
+            )
+            d_cost = float(d_res.get("cost_usd") or 0.0)
+            self.store.add_cost(ticket_id, None, d_cost)
+            if not d_res["ok"]:
+                return {"ok": False, "ticketId": ticket_id, "status": "DRAFTING", "error": d_res.get("error")}
+            self._log(ticket_id, "draft", "info", f"Revised section '{state.current_section}'", cost_usd=d_cost)
+            return {
+                "ok": True,
+                "ticketId": ticket_id,
+                "status": "DRAFTING",
+                "section": state.current_section,
+                "draftPath": state.draft_path,
+                "draftState": state.to_dict(),
+                "draftMarkdown": format_draft_gate_markdown(state),
+                "costUsd": round(state.total_cost_usd, 4),
+            }
+
+        # Approve current section and advance (or finalize after `implementation`)
+        approved_sec = state.current_section
+        if approved_sec not in state.completed_sections:
+            state.completed_sections.append(approved_sec)
+        state.history.append(
+            DraftRound(round_num=len(state.history) + 1, section=approved_sec, action="approve", user_input=combined_feedback)
+        )
+        nxt = next_section(approved_sec)
+        if nxt is None:
+            save_draft_state(rdir, state)
+            self._log(ticket_id, "draft", "info", f"Approved final section '{approved_sec}'; slicing plan")
+            return self._finalize_draft_to_plan(
+                ticket_id, state, ticket, hydrated, claude_bin=claude_bin, egm_mode_override=egm_mode
+            )
+
+        state.current_section = nxt
+        self._say(ticket_id, f"Approved '{approved_sec}' — drafting '{nxt}'...")
+        d_res = run_draft_section(
+            state=state,
+            ticket=ticket,
+            repos=self.cfg.repos,
+            section=nxt,
+            hydrated_context=hydrated,
+            cfg=self.cfg,
+            claude_bin=claude_bin,
+            run_dir=rdir,
+            env=env,
+            revision_feedback=combined_feedback,
+            on_event=self._stream_cb(ticket_id, f"draft:{nxt}", ticket_id=ticket_id),
+        )
+        d_cost = float(d_res.get("cost_usd") or 0.0)
+        self.store.add_cost(ticket_id, None, d_cost)
+        if not d_res["ok"]:
+            return {"ok": False, "ticketId": ticket_id, "status": "DRAFTING", "error": d_res.get("error")}
+        self._log(ticket_id, "draft", "info", f"Approved '{approved_sec}', paused at '{nxt}'", cost_usd=d_cost)
+        return {
+            "ok": True,
+            "ticketId": ticket_id,
+            "status": "DRAFTING",
+            "section": state.current_section,
+            "draftPath": state.draft_path,
+            "draftState": state.to_dict(),
+            "draftMarkdown": format_draft_gate_markdown(state),
+            "costUsd": round(state.total_cost_usd, 4),
+        }
+
+    # ------------------------------------------------------------------
     # Phase 2: Approve -> Seal Holdouts -> Parallel Multi-PR Execution
     # ------------------------------------------------------------------
 
@@ -514,10 +1005,21 @@ class ForgeEngine:
         answers_file: Optional[Path] = None,
         skip_seal: bool = False,
         no_reconcile: bool = False,
+        yes: bool = False,
     ) -> Dict[str, Any]:
         run_row = self.store.get_run(ticket_id)
         if run_row is None:
             return {"ok": False, "ticketId": ticket_id, "error": f"Unknown ticket run: {ticket_id}"}
+        if run_row.get("status") == "DRAFTING":
+            return {
+                "ok": False,
+                "ticketId": ticket_id,
+                "status": "DRAFTING",
+                "error": (
+                    f"Ticket {ticket_id} is still in EGM draft mode. "
+                    f"Complete drafting with `forge draft {ticket_id} --approve` (or `--finish`) first."
+                ),
+            }
         rdir = self.store.run_dir(ticket_id)
         plan_path = rdir / "plan.json"
         if plan_path.is_file():
@@ -543,6 +1045,7 @@ class ForgeEngine:
         claude_bin = discover_claude_bin(self.cfg.factory)
 
         # Reconcile plan.json & design.md against human answers before sealing/coding
+        old_pr_ids = [p.id for p in plan.prs]
         if eff_answers and not no_reconcile and claude_bin:
             self.store.upsert_run(ticket_id, status="RECONCILING", answers_text=eff_answers, error="")
             self._log(ticket_id, "reconcile", "info", "Reconciling plan with human answers")
@@ -566,7 +1069,7 @@ class ForgeEngine:
                 env=build_sanitized_env(first_repo),
                 transcript_path=reconcile_log,
                 max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
-                on_event=self._stream_cb(ticket_id, "reconcile"),
+                on_event=self._stream_cb(ticket_id, "reconcile", ticket_id=ticket_id),
             )
             self.store.add_cost(ticket_id, None, rec_hr.cost_usd)
             reconciled = False
@@ -591,7 +1094,31 @@ class ForgeEngine:
                             ticket_id,
                             f"Plan reconciled: {len(plan.prs)} PR(s) [{pr_list}] (${rec_hr.cost_usd:.2f}, details: {rdir / 'plan.json'})",
                         )
-            if not reconciled:
+            if reconciled:
+                scope_changed = ([p.id for p in plan.prs] != old_pr_ids) or bool(plan.questions)
+                if scope_changed and not yes:
+                    self.store.upsert_run(ticket_id, status="PAUSED_APPROVAL", answers_text=eff_answers, error="")
+                    self._log(
+                        ticket_id,
+                        "reconcile",
+                        "info",
+                        f"Scope changed ({len(old_pr_ids)} -> {len(plan.prs)} PR(s)); paused for confirmation before sealing",
+                    )
+                    self._say(
+                        ticket_id,
+                        f"Reconciled plan changed scope ({len(old_pr_ids)} -> {len(plan.prs)} PR(s)); pausing for confirmation before sealing.",
+                    )
+                    return {
+                        "ok": True,
+                        "ticketId": ticket_id,
+                        "status": "PAUSED_APPROVAL",
+                        "scopeChanged": True,
+                        "planPath": str(rdir / "plan.json"),
+                        "planMarkdown": _format_plan_markdown(plan),
+                        "prCount": len(plan.prs),
+                        "questions": plan.questions,
+                    }
+            else:
                 self._log(
                     ticket_id,
                     "reconcile",
@@ -634,7 +1161,7 @@ class ForgeEngine:
                     env=build_sanitized_env(rcfg),
                     run_dir=rdir,
                     base_ref=seal_base_ref,
-                    on_event=self._stream_cb(ticket_id, f"seal:{rname}"),
+                    on_event=self._stream_cb(ticket_id, f"seal:{rname}", ticket_id=ticket_id),
                 )
                 s_cost = float(s_res.get("cost_usd") or 0.0)
                 self.store.add_cost(ticket_id, None, s_cost)
@@ -840,7 +1367,9 @@ class ForgeEngine:
                     branch_name,
                     base_branch,
                     base_ref=base_ref,
-                    on_output=self._stream_cb(pr.id, "setup"),
+                    on_output=self._stream_cb(
+                        pr.id, "setup", ticket_id=ticket_id, pr_id=pr.id, live_only_when_quiet=False
+                    ),
                 )
                 self._log(ticket_id, "sandbox_up", "info", f"Opened slot-{handle.slot_id} ({branch_name} off {base_ref})", pr_id=pr.id)
                 self._say(pr.id, f"Opening worktree {branch_name} off {base_ref} (slot-{handle.slot_id})")
@@ -870,7 +1399,7 @@ class ForgeEngine:
                     env=handle.env,
                     transcript_path=impl_log,
                     max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
-                    on_event=self._stream_cb(pr.id, "impl"),
+                    on_event=self._stream_cb(pr.id, "impl", ticket_id=ticket_id, pr_id=pr.id),
                 )
                 pr_cost += impl_hr.cost_usd
                 self.store.add_cost(ticket_id, pr.id, impl_hr.cost_usd)
@@ -897,7 +1426,9 @@ class ForgeEngine:
                         pr_dir=pr_dir,
                         env=handle.env,
                         progress=lambda m, _pid=pr.id: self._say(_pid, m),
-                        on_event_factory=lambda step, _pid=pr.id: self._stream_cb(_pid, step),
+                        on_event_factory=lambda step, _pid=pr.id: self._stream_cb(
+                            _pid, step, ticket_id=ticket_id, pr_id=_pid
+                        ),
                     )
                     p_cost = float(pol_res.get("cost_usd") or 0.0)
                     pr_cost += p_cost
@@ -938,7 +1469,9 @@ class ForgeEngine:
                             repo_cfg.autofix_cmd,
                             handle,
                             timeout=180,
-                            on_output=self._stream_cb(pr.id, "autofix"),
+                            on_output=self._stream_cb(
+                                pr.id, "autofix", ticket_id=ticket_id, pr_id=pr.id, live_only_when_quiet=False
+                            ),
                         )
 
                     # Deterministic commit checkpoint so diff against base_branch reflects current work
@@ -952,7 +1485,9 @@ class ForgeEngine:
                             repo_cfg.lint_cmd,
                             handle,
                             timeout=300,
-                            on_output=self._stream_cb(pr.id, "lint"),
+                            on_output=self._stream_cb(
+                                pr.id, "lint", ticket_id=ticket_id, pr_id=pr.id, live_only_when_quiet=False
+                            ),
                         )
                         if lint_rc != 0:
                             lint_log = pr_dir / f"lint-pass-{pass_idx}.log"
@@ -966,7 +1501,9 @@ class ForgeEngine:
                             repo_cfg.test_cmd,
                             handle,
                             timeout=600,
-                            on_output=self._stream_cb(pr.id, "test"),
+                            on_output=self._stream_cb(
+                                pr.id, "test", ticket_id=ticket_id, pr_id=pr.id, live_only_when_quiet=False
+                            ),
                         )
                         if test_rc != 0:
                             test_log = pr_dir / f"test-pass-{pass_idx}.log"
@@ -1010,7 +1547,9 @@ class ForgeEngine:
                             has_seal=has_seal,
                             remaining_cost_usd=rem_cost,
                             progress=lambda m, _pid=pr.id, _pi=pass_idx, _tp=total_passes: self._say(_pid, f"Pass {_pi}/{_tp}: {m}"),
-                            on_event_factory=lambda step, _pid=pr.id: self._stream_cb(_pid, step),
+                            on_event_factory=lambda step, _pid=pr.id: self._stream_cb(
+                                _pid, step, ticket_id=ticket_id, pr_id=_pid
+                            ),
                         )
                         v_cost = float(ver_res.get("cost_usd") or 0.0)
                         pr_cost += v_cost
@@ -1080,7 +1619,7 @@ class ForgeEngine:
                         env=handle.env,
                         transcript_path=repair_log,
                         max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
-                        on_event=self._stream_cb(pr.id, f"repair-{repairs_used}"),
+                        on_event=self._stream_cb(pr.id, f"repair-{repairs_used}", ticket_id=ticket_id, pr_id=pr.id),
                     )
                     pr_cost += rep_hr.cost_usd
                     self.store.add_cost(ticket_id, pr.id, rep_hr.cost_usd)
@@ -1122,7 +1661,7 @@ class ForgeEngine:
                         claude_bin=claude_bin,
                         pr_dir=pr_dir,
                         env=handle.env,
-                        on_event=self._stream_cb(pr.id, "egm-drift"),
+                        on_event=self._stream_cb(pr.id, "egm-drift", ticket_id=ticket_id, pr_id=pr.id),
                     )
                     d_cost = float(drift_res.get("cost_usd") or 0.0)
                     pr_cost += d_cost
