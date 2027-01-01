@@ -21,6 +21,7 @@ from .egm import discover_egm_plugin_dir
 from .engine import ForgeEngine
 from .sandbox import SandboxManager
 from .store import ForgeStore
+from .tracker import resolve_ticket_id
 
 
 _INIT_TEMPLATE = """[factory]
@@ -44,6 +45,8 @@ fetch_cmd = ""
 comment_cmd = ""
 status_cmd = ""
 hydrate_cmd = ""
+# Optional regex with (?P<ticket_id>...) or group(1) for custom ticket URL formats
+# url_pattern = ""
 
 [egm]
 # off | lean (draft + parallel Goldfish + resolve) | full (5-stage uninterrupted)
@@ -180,8 +183,19 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_cli_ticket(eng: ForgeEngine, raw_ticket: Optional[str]) -> Optional[str]:
+    if raw_ticket is None:
+        return None
+    return resolve_ticket_id(raw_ticket, url_pattern=eng.cfg.tracker.url_pattern)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
+    try:
+        ticket_id = _resolve_cli_ticket(eng, args.ticket_id) or args.ticket_id
+    except ValueError as exc:
+        print(f"forge run: error: {exc}", file=sys.stderr)
+        return 1
     res = eng.run_ticket(
         args.ticket_id,
         spec_file=Path(args.spec).resolve() if args.spec else None,
@@ -198,12 +212,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2))
     elif res.get("status") == "DRAFTING" and res.get("draftMarkdown"):
         print(res["draftMarkdown"])
-        print(f"\nLogs: {eng.store.run_dir(args.ticket_id)}")
+        print(f"\nLogs: {eng.store.run_dir(ticket_id)}")
     elif res.get("planMarkdown"):
         print(res["planMarkdown"])
-        print(f"\nPlan saved: {res.get('planPath')} | Logs: {eng.store.run_dir(args.ticket_id)}")
+        print(f"\nPlan saved: {res.get('planPath')} | Logs: {eng.store.run_dir(ticket_id)}")
         if res.get("status") == "PAUSED_APPROVAL":
-            print(f"[forge] Paused for human sign-off. Run: forge approve {args.ticket_id} --answers \"...\"")
+            print(f"[forge] Paused for human sign-off. Run: forge approve {ticket_id} --answers \"...\"")
     elif res.get("summaryMarkdown"):
         print(res["summaryMarkdown"])
     elif res.get("error"):
@@ -225,8 +239,13 @@ def _apply_delivery_overrides(eng: ForgeEngine, args: argparse.Namespace) -> Non
 
 def _cmd_draft(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
+    try:
+        ticket_id = _resolve_cli_ticket(eng, args.ticket_id) or args.ticket_id
+    except ValueError as exc:
+        print(f"forge draft: error: {exc}", file=sys.stderr)
+        return 1
     res = eng.draft_ticket(
-        args.ticket_id,
+        ticket_id,
         approve=args.approve,
         revise=args.revise or "",
         choose=args.choose or "",
@@ -241,9 +260,9 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         print(res["draftMarkdown"])
     elif res.get("planMarkdown"):
         print(res["planMarkdown"])
-        print(f"\nPlan saved: {res.get('planPath')} | Logs: {eng.store.run_dir(args.ticket_id)}")
+        print(f"\nPlan saved: {res.get('planPath')} | Logs: {eng.store.run_dir(ticket_id)}")
         if res.get("status") == "PAUSED_APPROVAL":
-            print(f"[forge] Draft finalized. Run: forge approve {args.ticket_id} --answers \"...\"")
+            print(f"[forge] Draft finalized. Run: forge approve {ticket_id} --answers \"...\"")
     elif res.get("error"):
         print(f"forge draft: error: {res['error']}", file=sys.stderr)
     return 0 if res.get("ok") else 1
@@ -251,12 +270,17 @@ def _cmd_draft(args: argparse.Namespace) -> int:
 
 def _cmd_approve(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
+    try:
+        ticket_id = _resolve_cli_ticket(eng, args.ticket_id) or args.ticket_id
+    except ValueError as exc:
+        print(f"forge approve: error: {exc}", file=sys.stderr)
+        return 1
     if args.no_polish:
         eng.cfg.polish.simplify = False
         eng.cfg.polish.overengineering = False
     _apply_delivery_overrides(eng, args)
     res = eng.approve_ticket(
-        args.ticket_id,
+        ticket_id,
         answers=args.answers or "",
         answers_file=Path(args.answers_file).resolve() if args.answers_file else None,
         skip_seal=args.skip_seal,
@@ -267,7 +291,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2))
     elif res.get("status") == "PAUSED_APPROVAL" and res.get("planMarkdown"):
         print(res["planMarkdown"])
-        print(f"\n[forge] Scope changed after reconciliation. Confirm with: forge approve {args.ticket_id} --no-reconcile")
+        print(f"\n[forge] Scope changed after reconciliation. Confirm with: forge approve {ticket_id} --no-reconcile")
     elif res.get("summaryMarkdown"):
         print(res["summaryMarkdown"])
     elif res.get("error"):
@@ -277,11 +301,16 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
 def _cmd_resume(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
+    try:
+        ticket_id = _resolve_cli_ticket(eng, args.ticket_id) or args.ticket_id
+    except ValueError as exc:
+        print(f"forge resume: error: {exc}", file=sys.stderr)
+        return 1
     if args.no_polish:
         eng.cfg.polish.simplify = False
         eng.cfg.polish.overengineering = False
     _apply_delivery_overrides(eng, args)
-    res = eng.resume_ticket(args.ticket_id)
+    res = eng.resume_ticket(ticket_id)
     if args.json:
         print(json.dumps(res, indent=2))
     elif res.get("summaryMarkdown"):
@@ -293,14 +322,19 @@ def _cmd_resume(args: argparse.Namespace) -> int:
 
 def _cmd_sync(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
+    try:
+        ticket_id = _resolve_cli_ticket(eng, args.ticket_id) or args.ticket_id
+    except ValueError as exc:
+        print(f"forge sync: error: {exc}", file=sys.stderr)
+        return 1
     _apply_delivery_overrides(eng, args)
-    res = eng.sync_ticket(args.ticket_id)
+    res = eng.sync_ticket(ticket_id)
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         acts = res.get("actions") or []
         if not acts:
-            print(f"[forge] {args.ticket_id}: nothing to sync.")
+            print(f"[forge] {ticket_id}: nothing to sync.")
         for a in acts:
             print(f"- {a['pr_id']}: {a['action']} {a.get('detail', '')}".strip())
     return 0 if res.get("ok") else 1
@@ -308,8 +342,13 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
 def _cmd_watch(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
+    try:
+        ticket_id = _resolve_cli_ticket(eng, args.ticket_id) or args.ticket_id
+    except ValueError as exc:
+        print(f"forge watch: error: {exc}", file=sys.stderr)
+        return 1
     res = eng.watch_ticket(
-        args.ticket_id,
+        ticket_id,
         once=args.once,
         interval_sec=args.interval,
         max_polls=args.max_polls,
@@ -320,7 +359,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         print(f"forge watch: error: {res['error']}", file=sys.stderr)
     else:
         print(
-            f"[forge] {args.ticket_id}: watch finished (polls={res.get('polls', 1)}, "
+            f"[forge] {ticket_id}: watch finished (polls={res.get('polls', 1)}, "
             f"open={res.get('openPrs', 0)}, actions={len(res.get('actions') or [])}, "
             f"escalations={len(res.get('escalations') or [])}, cost=${float(res.get('costUsd') or 0.0):.2f})"
         )
@@ -330,12 +369,17 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
     if args.ticket_id:
-        run_row = eng.store.get_run(args.ticket_id)
-        if not run_row:
-            print(f"forge status: unknown ticket {args.ticket_id}", file=sys.stderr)
+        try:
+            ticket_id = _resolve_cli_ticket(eng, args.ticket_id) or args.ticket_id
+        except ValueError as exc:
+            print(f"forge status: error: {exc}", file=sys.stderr)
             return 1
-        prs = eng.store.list_prs(args.ticket_id)
-        dstate = load_draft_state(eng.store.run_dir(args.ticket_id))
+        run_row = eng.store.get_run(ticket_id)
+        if not run_row:
+            print(f"forge status: unknown ticket {ticket_id}", file=sys.stderr)
+            return 1
+        prs = eng.store.list_prs(ticket_id)
+        dstate = load_draft_state(eng.store.run_dir(ticket_id))
         payload = {"ok": True, "run": run_row, "prs": prs, "slots": eng.store.list_slots()}
         if dstate is not None and run_row.get("status") == "DRAFTING":
             payload["draftState"] = dstate.to_dict()
@@ -343,7 +387,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(json.dumps(payload, indent=2))
         else:
             print(f"{run_row['ticket_id']}: {run_row['status']} (${float(run_row['total_cost_usd'] or 0.0):.2f})")
-            print(f"  Details: {eng.store.run_dir(args.ticket_id)}")
+            print(f"  Details: {eng.store.run_dir(ticket_id)}")
             if dstate is not None and run_row.get("status") == "DRAFTING":
                 print(f"  Draft: section={dstate.current_section} decisions={len(dstate.decisions)} file={dstate.draft_path}")
             for p in prs:
@@ -369,9 +413,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_logs(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
-    events = eng.store.list_events(args.ticket_id, limit=args.limit)
+    try:
+        ticket_id = _resolve_cli_ticket(eng, args.ticket_id) or args.ticket_id
+    except ValueError as exc:
+        print(f"forge logs: error: {exc}", file=sys.stderr)
+        return 1
+    events = eng.store.list_events(ticket_id, limit=args.limit)
     if args.json:
-        print(json.dumps({"ok": True, "ticketId": args.ticket_id, "events": events}, indent=2))
+        print(json.dumps({"ok": True, "ticketId": ticket_id, "events": events}, indent=2))
     else:
         for ev in events:
             pr_part = f" [{ev['pr_id']}]" if ev.get("pr_id") else ""
@@ -412,7 +461,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_doc.add_argument("--json", action="store_true")
 
     c_run = sub.add_parser("run", parents=[common], help="Intake ticket, draft multi-PR DAG + edge-case questions, pause for approval.")
-    c_run.add_argument("ticket_id")
+    c_run.add_argument("ticket_id", help="Ticket ID or URL.")
     c_run.add_argument("--spec", default=None, help="Optional existing design/spec markdown file.")
     c_run.add_argument("--plan-file", default=None, help="Optional pre-written plan.json (skips planner LLM).")
     c_run.add_argument("--dry-run", action="store_true")
@@ -425,7 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_run.add_argument("--json", action="store_true")
 
     c_drf = sub.add_parser("draft", parents=[common], help="Inspect, revise, approve, or finish an active egm-draft session.")
-    c_drf.add_argument("ticket_id")
+    c_drf.add_argument("ticket_id", help="Ticket ID or URL.")
     c_drf.add_argument("--approve", action="store_true", help="Approve current section and advance (or finalize after implementation).")
     c_drf.add_argument("--revise", default=None, help="Revision instructions for the active section.")
     c_drf.add_argument("--choose", default=None, help="Selected option ID(s) for open Rule 13 decision(s), e.g. 'D1=2'.")
@@ -436,7 +485,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_drf.add_argument("--json", action="store_true")
 
     c_app = sub.add_parser("approve", parents=[common], help="Approve plan/answers, seal holdouts, and execute PR DAG.")
-    c_app.add_argument("ticket_id")
+    c_app.add_argument("ticket_id", help="Ticket ID or URL.")
     c_app.add_argument("--answers", default=None)
     c_app.add_argument("--answers-file", default=None)
     c_app.add_argument("--skip-seal", action="store_true")
@@ -448,31 +497,31 @@ def build_parser() -> argparse.ArgumentParser:
     c_app.add_argument("--json", action="store_true")
 
     c_res = sub.add_parser("resume", parents=[common], help="Resume a blocked or interrupted ticket run.")
-    c_res.add_argument("ticket_id")
+    c_res.add_argument("ticket_id", help="Ticket ID or URL.")
     c_res.add_argument("--no-polish", action="store_true", help="Skip post-implement simplify and over-engineering passes.")
     c_res.add_argument("--mark-ready", action="store_true", help="Mark passing PRs ready for review (overrides [delivery].mark_ready).")
     c_res.add_argument("--notify-channel", default=None, help="Override [delivery].notify_channel for review notifications.")
     c_res.add_argument("--json", action="store_true")
 
     c_sync = sub.add_parser("sync", parents=[common], help="Detect merged parent PRs, rebase stacked children, and rebase Verigate seals.")
-    c_sync.add_argument("ticket_id")
+    c_sync.add_argument("ticket_id", help="Ticket ID or URL.")
     c_sync.add_argument("--mark-ready", action="store_true", help="Mark rebased root PRs ready for review (when stack_policy='root_only').")
     c_sync.add_argument("--notify-channel", default=None, help="Override [delivery].notify_channel for review notifications.")
     c_sync.add_argument("--json", action="store_true")
 
     c_wat = sub.add_parser("watch", parents=[common], help="Watch open PRs for review comments, CI failures, and merges.")
-    c_wat.add_argument("ticket_id")
+    c_wat.add_argument("ticket_id", help="Ticket ID or URL.")
     c_wat.add_argument("--once", action="store_true", help="Run a single poll cycle and exit.")
     c_wat.add_argument("--interval", type=int, default=None, help="Override [watch].poll_interval_sec.")
     c_wat.add_argument("--max-polls", type=int, default=0, help="Stop after N polls (0 = until all PRs merge/close).")
     c_wat.add_argument("--json", action="store_true")
 
     c_st = sub.add_parser("status", parents=[common], help="Show status of all runs or a single ticket.")
-    c_st.add_argument("ticket_id", nargs="?", default=None)
+    c_st.add_argument("ticket_id", nargs="?", default=None, help="Ticket ID or URL.")
     c_st.add_argument("--json", action="store_true")
 
     c_log = sub.add_parser("logs", parents=[common], help="Show event log for a ticket run.")
-    c_log.add_argument("ticket_id")
+    c_log.add_argument("ticket_id", help="Ticket ID or URL.")
     c_log.add_argument("--limit", type=int, default=200)
     c_log.add_argument("--json", action="store_true")
 

@@ -116,6 +116,7 @@ class TrackerConfig:
     status_cmd: str = ""
     hydrate_cmd: str = ""
     poll_cmd: str = ""
+    url_pattern: str = ""
 
 
 @dataclass
@@ -476,6 +477,7 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         status_cmd=str(t_raw.get("status_cmd") or ""),
         hydrate_cmd=str(t_raw.get("hydrate_cmd") or ""),
         poll_cmd=str(t_raw.get("poll_cmd") or ""),
+        url_pattern=str(t_raw.get("url_pattern") or "").strip(),
     )
 
     d_raw = data.get("delivery") if isinstance(data.get("delivery"), dict) else {}

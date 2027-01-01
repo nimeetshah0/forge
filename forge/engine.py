@@ -65,7 +65,7 @@ from .polish import run_polish_stage
 from .runner import extract_json_block, run_claude_headless
 from .sandbox import SandboxError, SandboxHandle, SandboxManager, run_repo_hook
 from .store import ForgeStore, safe_slug
-from .tracker import TrackerAdapter
+from .tracker import TrackerAdapter, is_ticket_url, resolve_ticket_id
 from .verifier import rebase_repo_seal, run_verigate_pass, seal_repo_holdouts
 
 
@@ -319,6 +319,12 @@ class ForgeEngine:
         self.store.add_event(ticket_id, stage, kind, message, pr_id=pr_id, cost_usd=cost_usd)
         self._emit_live(ticket_id, stage=stage, kind=kind, text=message, pr_id=pr_id, cost_usd=cost_usd)
 
+    def _resolve_ticket(self, raw_ticket: str) -> Tuple[str, str]:
+        cleaned = (raw_ticket or "").strip()
+        source_url = cleaned if is_ticket_url(cleaned) else ""
+        ticket_id = resolve_ticket_id(cleaned, url_pattern=self.cfg.tracker.url_pattern)
+        return ticket_id, source_url
+
     def _load_plan(self, ticket_id: str) -> Optional[TicketPlan]:
         run_row = self.store.get_run(ticket_id)
         if not run_row or not run_row.get("plan_json"):
@@ -424,6 +430,8 @@ class ForgeEngine:
         if not self.cfg.repos:
             raise ValueError("No [repos.<name>] configured in forge.toml.")
 
+        ticket_id, source_url = self._resolve_ticket(ticket_id)
+
         eff_egm_mode = (egm_mode or self.cfg.egm.mode or "off").strip().lower()
         if eff_egm_mode not in ("off", "lean", "full"):
             raise ValueError(f"Invalid egm mode: {eff_egm_mode!r} (expected 'off', 'lean', or 'full')")
@@ -435,10 +443,15 @@ class ForgeEngine:
             spec_path=str(spec_file.resolve()) if spec_file else None,
             error="",
         )
+        if source_url:
+            self._log(ticket_id, "intake", "info", f"Resolved URL -> {ticket_id}")
+            self._say(ticket_id, f"Resolved ticket URL -> {ticket_id}")
         self._log(ticket_id, "intake", "info", f"Starting forge intake for {ticket_id}")
         self._say(ticket_id, f"Fetching ticket {ticket_id}...")
 
         ticket = self.tracker.fetch(ticket_id)
+        if source_url and not ticket.get("url"):
+            ticket["url"] = source_url
         rdir = self.store.run_dir(ticket_id)
         (rdir / "ticket.json").write_text(json.dumps(ticket, indent=2) + "\n", encoding="utf-8")
 
@@ -839,6 +852,7 @@ class ForgeEngine:
         finish: bool = False,
         egm_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
+        ticket_id, _ = self._resolve_ticket(ticket_id)
         rdir = self.store.run_dir(ticket_id)
         state = load_draft_state(rdir)
         if state is None:
@@ -1007,6 +1021,7 @@ class ForgeEngine:
         no_reconcile: bool = False,
         yes: bool = False,
     ) -> Dict[str, Any]:
+        ticket_id, _ = self._resolve_ticket(ticket_id)
         run_row = self.store.get_run(ticket_id)
         if run_row is None:
             return {"ok": False, "ticketId": ticket_id, "error": f"Unknown ticket run: {ticket_id}"}
@@ -1188,6 +1203,7 @@ class ForgeEngine:
         return self._execute_dag(ticket_id, plan, eff_answers, seal_status)
 
     def resume_ticket(self, ticket_id: str) -> Dict[str, Any]:
+        ticket_id, _ = self._resolve_ticket(ticket_id)
         run_row = self.store.get_run(ticket_id)
         if run_row is None:
             return {"ok": False, "ticketId": ticket_id, "error": f"Unknown ticket run: {ticket_id}"}
@@ -1811,6 +1827,7 @@ class ForgeEngine:
     # ------------------------------------------------------------------
 
     def sync_ticket(self, ticket_id: str) -> Dict[str, Any]:
+        ticket_id, _ = self._resolve_ticket(ticket_id)
         plan = self._load_plan(ticket_id)
         if plan is None:
             return {"ok": False, "ticketId": ticket_id, "error": f"No saved plan for {ticket_id}"}
@@ -1942,6 +1959,7 @@ class ForgeEngine:
     ) -> Dict[str, Any]:
         from .watcher import watch_ticket_loop
 
+        ticket_id, _ = self._resolve_ticket(ticket_id)
         return watch_ticket_loop(
             self,
             ticket_id,

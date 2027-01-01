@@ -27,6 +27,8 @@ comment_cmd = "my-tickets comment {ticket_id} --file {body_file}"
 status_cmd  = "my-tickets set-status {ticket_id} {status}"
 # Optional deterministic context hydration before planning (linked docs/logs/specs)
 hydrate_cmd = ""
+# Optional regex with (?P<ticket_id>...) or group(1) for custom ticket URL formats
+# url_pattern = ""
 
 [egm]
 # off | lean (egm-draft template + parallel Goldfish + headless egm-resolve) | full (5-stage uninterrupted)
