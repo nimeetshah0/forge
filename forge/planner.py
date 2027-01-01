@@ -308,9 +308,9 @@ def build_eval_author_prompt(
             "If that directory already contains holdout files from an unrelated earlier ticket, pass ONLY the newly written holdout file(s) to `acceptance seal` (and use a dedicated runner script if needed).",
             "Tag each holdout test file (or test block) with the matching scope tag so each PR runs its own slice:",
             scope_lines,
-            "Use `# verigate-scope: <tag>` (Python/Elixir) or `// verigate-scope: <tag>` (TS/JS).",
+            "Use `# verigate-scope: <tag>` (Python/Elixir) or `// verigate-scope: <tag>` (TS/JS). Every scope tag listed above must appear in at least one sealed file.",
             "When mocking internal modules in JS/TS (e.g. Vitest/Jest `vi.mock`), preserve constants and non-function exports via `...(await vi.importActual(...))` (or export all referenced constants) so routes importing module constants do not fail on mock proxies.",
-            f"Then run: `{verigate_bin} acceptance seal --repo . --base {base_branch} --holdout <sealed_file> --test-cmd \"... {{holdout}}\" --strict --json`",
+            f"IMPORTANT: `verigate acceptance seal` overwrites `eval_seal.json` on every invocation — do NOT run it once per PR. Pass ALL newly written holdout files together in ONE single command: `{verigate_bin} acceptance seal --repo . --base {base_branch} --holdout <sealed_file_1> <sealed_file_2> ... --test-cmd \"... {{holdout}}\" --strict --json`",
             "Never modify production files or pre-existing tests. Reply with seal status, assertion count, and category summary ONLY (never paste holdout source code).",
         ]
     )

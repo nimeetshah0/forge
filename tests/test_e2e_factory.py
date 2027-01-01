@@ -917,6 +917,158 @@ branch_prefix = "dev"
             self.assertEqual(create_call[create_call.index("--head") + 1], "dev/ticket-960-pr-1")
             self.assertNotIn("--label", create_call)
 
+    def test_seal_scope_validation_auto_reseal_and_scope_not_found_halt(self) -> None:
+        from forge.config import FactorySettings, ForgeConfig, RepoConfig, TrackerConfig
+        from forge.planner import PlanPR
+        from forge.verifier import find_missing_sealed_scopes, run_verigate_pass, seal_repo_holdouts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            state_dir = root / "state"
+            sealed_dir = state_dir / "eval" / "sealed"
+            sealed_dir.mkdir(parents=True)
+            seal_file = state_dir / "eval_seal.json"
+            reseal_log = root / "reseal_calls.jsonl"
+            run_dir = root / "run"
+            run_dir.mkdir()
+            spec_file = root / "spec.md"
+            spec_file.write_text("# Spec\n", encoding="utf-8")
+
+            # 1. find_missing_sealed_scopes catches overwritten seal holding only pr-4
+            p4 = sealed_dir / "pr4.test.ts"
+            p4.write_text("// verigate-scope: pr-4\nit('x', () => {});\n", encoding="utf-8")
+            self.assertEqual(
+                find_missing_sealed_scopes({"holdoutFiles": [str(p4)]}, ["pr-1", "pr-2", "pr-4"]),
+                ["pr-1", "pr-2"],
+            )
+
+            # 2. seal_repo_holdouts auto-re-seals when eval-author wrote both pr-1 & pr-2 files but only sealed pr-2
+            verigate_bin = _write_exec(
+                root / "fake_verigate",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:2] == ["acceptance", "init"]:
+    print(json.dumps({{"ok": True, "path": {str(root / 'brief.md')!r}, "sealedDir": {str(sealed_dir)!r}}}))
+elif args[:2] == ["acceptance", "seal"]:
+    ho_idx = args.index("--holdout") + 1
+    ho_files = []
+    for tok in args[ho_idx:]:
+        if tok.startswith("--"):
+            break
+        ho_files.append(tok)
+    with Path({str(reseal_log)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(ho_files) + "\\n")
+    Path({str(seal_file)!r}).write_text(json.dumps({{
+        "ok": True,
+        "holdoutFiles": ho_files,
+        "testCommandTemplate": "vitest run {{holdout}}",
+    }}), encoding="utf-8")
+    print(json.dumps({{"ok": True}}))
+elif args[:2] == ["acceptance", "run"]:
+    print(json.dumps({{"ok": False, "status": "SCOPE_NOT_FOUND", "reason": "No sealed holdout matched", "trialsPassed": 0, "trialsTotal": 3}}))
+elif args[:2] == ["acceptance", "audit-diff"]:
+    print(json.dumps({{"ok": True, "violations": []}}))
+elif args[:1] == ["report"]:
+    if "--markdown" in args:
+        print("# Report")
+    else:
+        print(json.dumps({{"ok": True, "verdict": "VERIGATE PASS", "codeBlockers": [], "vrrStop": {{"decision": "CONTINUE_REPAIR"}}}}))
+""",
+            )
+            claude_bin = _write_exec(
+                root / "fake_claude",
+                f"""
+import json, sys
+from pathlib import Path
+_ = sys.stdin.read()
+sdir = Path({str(sealed_dir)!r})
+f1 = sdir / "holdout-pr1.test.ts"
+f2 = sdir / "holdout-pr2.test.ts"
+f1.write_text("// verigate-scope: pr-1\\nit('1', () => {{}});\\n", encoding="utf-8")
+f2.write_text("// verigate-scope: pr-2\\nit('2', () => {{}});\\n", encoding="utf-8")
+# Simulate eval-author bug: seal only f2, overwriting f1
+Path({str(seal_file)!r}).write_text(json.dumps({{
+    "ok": True,
+    "holdoutFiles": [str(f2)],
+    "testCommandTemplate": "vitest run {{holdout}}",
+}}), encoding="utf-8")
+print(json.dumps({{"type": "result", "result": "SEALED", "total_cost_usd": 0.05, "num_turns": 1}}))
+""",
+            )
+            repo_cfg = RepoConfig(name="app", path=repo, base_branch="main")
+            cfg = ForgeConfig(
+                config_path=None,
+                factory=FactorySettings(max_repair_passes=2, state_dir=str(state_dir)),
+                tracker=TrackerConfig(),
+                repos={"app": repo_cfg},
+            )
+            prs = [
+                PlanPR(id="pr-1", repo="app", title="One", scope_tag="pr-1"),
+                PlanPR(id="pr-2", repo="app", title="Two", scope_tag="pr-2"),
+            ]
+            s_res = seal_repo_holdouts(
+                repo_cfg=repo_cfg,
+                prs_for_repo=prs,
+                spec_file=spec_file,
+                verigate_bin=str(verigate_bin),
+                claude_bin=str(claude_bin),
+                cfg=cfg,
+                env=dict(os.environ),
+                run_dir=run_dir,
+                base_ref="main",
+            )
+            self.assertTrue(s_res["ok"], s_res)
+            self.assertTrue(s_res["sealed"])
+            self.assertEqual(s_res["missingScopes"], [])
+            reseal_calls = [json.loads(l) for l in reseal_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(reseal_calls), 1)
+            self.assertEqual(len(reseal_calls[0]), 2)
+
+            # Missing scope with no matching file fails seal cleanly
+            prs_missing = [
+                PlanPR(id="pr-1", repo="app", title="One", scope_tag="pr-1"),
+                PlanPR(id="pr-9", repo="app", title="Nine", scope_tag="pr-9"),
+            ]
+            s_bad = seal_repo_holdouts(
+                repo_cfg=repo_cfg,
+                prs_for_repo=prs_missing,
+                spec_file=spec_file,
+                verigate_bin=str(verigate_bin),
+                claude_bin=str(claude_bin),
+                cfg=cfg,
+                env=dict(os.environ),
+                run_dir=run_dir,
+                base_ref="main",
+            )
+            self.assertFalse(s_bad["ok"])
+            self.assertFalse(s_bad["sealed"])
+            self.assertEqual(s_bad["missingScopes"], ["pr-1", "pr-9"])
+            self.assertIn("pr-9", s_bad["error"])
+
+            # 3. run_verigate_pass halts immediately (STOP_STALLED) on SCOPE_NOT_FOUND
+            v_res = run_verigate_pass(
+                repo,
+                pr=prs[0],
+                base_branch="main",
+                verigate_bin=str(verigate_bin),
+                claude_bin=None,
+                cfg=cfg,
+                repo_cfg=repo_cfg,
+                env=dict(os.environ),
+                pr_dir=run_dir / "pr-1",
+                pass_num=1,
+                max_passes=3,
+                has_seal=True,
+                remaining_cost_usd=5.0,
+            )
+            self.assertFalse(v_res["ok"])
+            self.assertEqual(v_res["vrr_stop"]["decision"], "STOP_STALLED")
+            self.assertIn("SCOPE_NOT_FOUND", v_res["code_blockers"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

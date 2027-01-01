@@ -3,13 +3,61 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .config import ForgeConfig, RepoConfig
 from .planner import PlanPR, build_catch_candidates_prompt, build_eval_author_prompt, build_skeptic_prompt
 from .runner import extract_json_block, run_claude_headless
+
+
+_FILE_SCOPE_RE = re.compile(r"(?:#|//)\s*verigate-scope\s*:\s*([A-Za-z0-9_.,-]+)", re.IGNORECASE)
+_EX_MODULETAG_SCOPE_RE = re.compile(r"@moduletag\s+scope:\s*[\"']?([A-Za-z0-9_.-]+)[\"']?", re.IGNORECASE)
+_EX_TAG_SCOPE_RE = re.compile(r"@tag\s+scope:\s*[\"']?([A-Za-z0-9_.-]+)[\"']?", re.IGNORECASE)
+_INLINE_BRACKET_SCOPE_RE = re.compile(r"(?:test|it|describe)\s*\(?\s*[\"'][^\"']*\[([A-Za-z0-9_-]+)\]", re.IGNORECASE)
+
+
+def _extract_scopes_from_file(path: Path) -> Set[str]:
+    """Extract lowercased Verigate scope tags present in a holdout test file."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+    scopes: Set[str] = set()
+    for m in _FILE_SCOPE_RE.finditer(text):
+        for tok in m.group(1).split(","):
+            t = tok.strip().lower()
+            if t:
+                scopes.add(t)
+    for pat in (_EX_MODULETAG_SCOPE_RE, _EX_TAG_SCOPE_RE, _INLINE_BRACKET_SCOPE_RE):
+        for m in pat.finditer(text):
+            t = m.group(1).strip().lower()
+            if t:
+                scopes.add(t)
+    return scopes
+
+
+def find_missing_sealed_scopes(seal_data: Dict[str, Any], expected_scopes: Sequence[str]) -> List[str]:
+    """Return expected scope tags not matched by any file in `seal_data['holdoutFiles']`."""
+    present: Set[str] = set()
+    for raw in seal_data.get("holdoutFiles") or []:
+        p = Path(str(raw))
+        if p.is_file():
+            present.update(_extract_scopes_from_file(p))
+    missing: List[str] = []
+    seen: Set[str] = set()
+    for sc in expected_scopes:
+        orig = str(sc or "").strip()
+        low = orig.lower()
+        if not orig or low in seen:
+            continue
+        seen.add(low)
+        if low not in present:
+            missing.append(orig)
+    return missing
 
 
 def _run_verigate(
@@ -90,6 +138,7 @@ def seal_repo_holdouts(
         eff_base,
         verigate_bin=verigate_bin,
     )
+    seal_start_ts = time.time()
     hr = run_claude_headless(
         prompt,
         repo_cfg.path,
@@ -107,6 +156,7 @@ def seal_repo_holdouts(
         max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
     )
     seal_path = Path(sealed_dir).parent.parent / "eval_seal.json"
+    seal_data: Dict[str, Any] = {}
     sealed_ok = False
     if seal_path.is_file():
         try:
@@ -114,14 +164,80 @@ def seal_repo_holdouts(
             sealed_ok = bool(seal_data.get("ok"))
         except (OSError, json.JSONDecodeError):
             sealed_ok = False
+
+    expected_scopes = [p.scope_tag or p.id for p in prs_for_repo]
+    missing_scopes: List[str] = []
+    if sealed_ok and expected_scopes:
+        missing_scopes = find_missing_sealed_scopes(seal_data, expected_scopes)
+        if missing_scopes:
+            # Auto-recover when eval-author wrote all files during this run but sealed them one by one
+            wanted = {s.lower() for s in expected_scopes}
+            cand_by_path: Dict[str, Path] = {}
+            for raw in seal_data.get("holdoutFiles") or []:
+                rp = Path(str(raw))
+                if rp.is_file():
+                    cand_by_path[str(rp.resolve())] = rp
+            sealed_dir_p = Path(sealed_dir)
+            if sealed_dir_p.is_dir():
+                for fp in sorted(sealed_dir_p.iterdir()):
+                    if not fp.is_file():
+                        continue
+                    try:
+                        if fp.stat().st_mtime < seal_start_ts - 2.0:
+                            continue
+                    except OSError:
+                        continue
+                    if _extract_scopes_from_file(fp) & wanted:
+                        cand_by_path[str(fp.resolve())] = fp
+            cand_files = sorted(cand_by_path.values(), key=lambda p: str(p))
+            covered: Set[str] = set()
+            for cf in cand_files:
+                covered.update(_extract_scopes_from_file(cf))
+            test_cmd_tpl = str(seal_data.get("testCommandTemplate") or "").strip()
+            if wanted.issubset(covered) and test_cmd_tpl and cand_files:
+                rc_rs, _out_rs, _err_rs = _run_verigate(
+                    verigate_bin,
+                    [
+                        "acceptance", "seal",
+                        "--repo", str(repo_cfg.path),
+                        "--base", eff_base,
+                        "--holdout", *(str(p) for p in cand_files),
+                        "--test-cmd", test_cmd_tpl,
+                        "--strict",
+                        "--json",
+                    ],
+                    repo_cfg.path,
+                    env=env,
+                    timeout=180,
+                )
+                if rc_rs == 0 and seal_path.is_file():
+                    try:
+                        seal_data = json.loads(seal_path.read_text(encoding="utf-8"))
+                        sealed_ok = bool(seal_data.get("ok"))
+                        missing_scopes = find_missing_sealed_scopes(seal_data, expected_scopes)
+                    except (OSError, json.JSONDecodeError):
+                        sealed_ok = False
+        if missing_scopes:
+            sealed_ok = False
+
+    err_msg = ""
+    if missing_scopes:
+        err_msg = (
+            f"Seal missing scope tag(s) {', '.join(missing_scopes)} "
+            "(re-seal with all holdout files in one --holdout command)"
+        )
+    elif not (hr.ok and sealed_ok):
+        err_msg = hr.failure_message or "Holdout seal not created/verified"
+
     return {
         "ok": hr.ok and sealed_ok,
         "sealed": sealed_ok,
         "briefPath": brief_path,
         "sealedDir": sealed_dir,
+        "missingScopes": missing_scopes,
         "cost_usd": hr.cost_usd,
         "summary": hr.text[:600],
-        "error": "" if (hr.ok and sealed_ok) else (hr.failure_message or "Holdout seal not created/verified"),
+        "error": err_msg,
     }
 
 
@@ -173,6 +289,7 @@ def run_verigate_pass(
     redacted_chunks: List[str] = []
     catch_lines: List[str] = []
     holdout_ok = True
+    holdout_status = ""
     holdout_summary = "skipped (no seal)"
     holdout_reason = ""
 
@@ -401,6 +518,18 @@ def run_verigate_pass(
             code_blockers.append(holdout_reason or "Sealed holdout acceptance failed")
         if not audit_ok:
             code_blockers.append("Anti-cheat violations detected in diff")
+
+    # SCOPE_NOT_FOUND is a seal configuration error, never fixable by editing PR code
+    if has_seal and not holdout_ok and holdout_status == "SCOPE_NOT_FOUND":
+        scope_msg = (
+            f"Seal configuration error (SCOPE_NOT_FOUND): no sealed holdout matched "
+            f"--scope {pr.scope_tag or pr.id}. Re-seal with all holdout files in one --holdout command."
+        )
+        code_blockers = [scope_msg]
+        vrr_stop = {
+            "decision": "STOP_STALLED",
+            "reason": "SCOPE_NOT_FOUND is a seal configuration error, not a code bug",
+        }
 
     anti_cheat_lines = _format_anti_cheat_lines(anti_cheat_violations)
     redacted_holdout_output = "\n\n".join(redacted_chunks).strip()
