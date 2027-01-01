@@ -9,6 +9,7 @@ from forge.config import RepoConfig
 from forge.planner import (
     PlanPR,
     TicketPlan,
+    build_catch_candidates_prompt,
     build_eval_author_prompt,
     build_reconcile_plan_prompt,
     build_repair_prompt,
@@ -100,6 +101,12 @@ class TestPlannerAndDAG(unittest.TestCase):
         self.assertIn("/opt/bin/verigate acceptance seal", ea)
         self.assertIn("importActual", ea)
         self.assertIn("overwrites `eval_seal.json`", ea)
+
+        cp = build_catch_candidates_prompt(plan.prs[0], "main", "/tmp/cands.json")
+        self.assertIn("path aliases", cp)
+        self.assertIn("importActual", cp)
+        self.assertIn("self-contained", cp)
+        self.assertIn("describe, it, expect, vi", cp)
 
         rp = build_repair_prompt(
             plan,
