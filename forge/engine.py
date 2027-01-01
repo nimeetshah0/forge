@@ -194,12 +194,14 @@ class ForgeEngine:
         store: ForgeStore,
         *,
         progress_fn: Optional[Callable[[str], None]] = None,
+        verbose: Optional[bool] = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
         self.tracker = TrackerAdapter(cfg.tracker)
         self.sandboxes = SandboxManager(store, cfg)
         self._progress_fn = progress_fn
+        self.verbose = bool(cfg.factory.verbose if verbose is None else verbose)
         self._progress_lock = threading.Lock()
 
     def _say(self, prefix: str, message: str) -> None:
@@ -209,6 +211,12 @@ class ForgeEngine:
         line = f"[{ts}] [{prefix}] {message}"
         with self._progress_lock:
             self._progress_fn(line)
+
+    def _stream_cb(self, prefix: str, stage_label: str = "") -> Optional[Callable[[str], None]]:
+        if not self.verbose or self._progress_fn is None:
+            return None
+        tag = f"{prefix}:{stage_label}" if stage_label else prefix
+        return lambda line: self._say(tag, f"  {line}")
 
     def _log(
         self,
@@ -395,6 +403,7 @@ class ForgeEngine:
                 env=env,
                 transcript_path=rdir / "plan.jsonl",
                 max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+                on_event=self._stream_cb(ticket_id, "plan"),
             )
             plan_cost = hr.cost_usd
             self.store.add_cost(ticket_id, None, plan_cost)
@@ -431,6 +440,7 @@ class ForgeEngine:
                 env=build_sanitized_env(first_repo),
                 mode_override=eff_egm_mode,
                 progress_fn=lambda m: self._say(ticket_id, m),
+                on_event_factory=lambda lbl: self._stream_cb(ticket_id, f"egm:{lbl}"),
             )
             e_cost = float(egm_res.get("cost_usd") or 0.0)
             plan_cost += e_cost
@@ -556,6 +566,7 @@ class ForgeEngine:
                 env=build_sanitized_env(first_repo),
                 transcript_path=reconcile_log,
                 max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+                on_event=self._stream_cb(ticket_id, "reconcile"),
             )
             self.store.add_cost(ticket_id, None, rec_hr.cost_usd)
             reconciled = False
@@ -623,6 +634,7 @@ class ForgeEngine:
                     env=build_sanitized_env(rcfg),
                     run_dir=rdir,
                     base_ref=seal_base_ref,
+                    on_event=self._stream_cb(ticket_id, f"seal:{rname}"),
                 )
                 s_cost = float(s_res.get("cost_usd") or 0.0)
                 self.store.add_cost(ticket_id, None, s_cost)
@@ -828,6 +840,7 @@ class ForgeEngine:
                     branch_name,
                     base_branch,
                     base_ref=base_ref,
+                    on_output=self._stream_cb(pr.id, "setup"),
                 )
                 self._log(ticket_id, "sandbox_up", "info", f"Opened slot-{handle.slot_id} ({branch_name} off {base_ref})", pr_id=pr.id)
                 self._say(pr.id, f"Opening worktree {branch_name} off {base_ref} (slot-{handle.slot_id})")
@@ -857,6 +870,7 @@ class ForgeEngine:
                     env=handle.env,
                     transcript_path=impl_log,
                     max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+                    on_event=self._stream_cb(pr.id, "impl"),
                 )
                 pr_cost += impl_hr.cost_usd
                 self.store.add_cost(ticket_id, pr.id, impl_hr.cost_usd)
@@ -883,6 +897,7 @@ class ForgeEngine:
                         pr_dir=pr_dir,
                         env=handle.env,
                         progress=lambda m, _pid=pr.id: self._say(_pid, m),
+                        on_event_factory=lambda step, _pid=pr.id: self._stream_cb(_pid, step),
                     )
                     p_cost = float(pol_res.get("cost_usd") or 0.0)
                     pr_cost += p_cost
@@ -919,7 +934,12 @@ class ForgeEngine:
                     # Stripe #4: mechanical autofix before spending LLM turns on style/formatting
                     self.store.upsert_pr(ticket_id, pr.id, stage="autofix")
                     if repo_cfg.autofix_cmd.strip():
-                        run_repo_hook(repo_cfg.autofix_cmd, handle, timeout=180)
+                        run_repo_hook(
+                            repo_cfg.autofix_cmd,
+                            handle,
+                            timeout=180,
+                            on_output=self._stream_cb(pr.id, "autofix"),
+                        )
 
                     # Deterministic commit checkpoint so diff against base_branch reflects current work
                     commit_all(handle.worktree_path, f"feat({ticket_id}): {pr.id} {pr.title}")
@@ -928,7 +948,12 @@ class ForgeEngine:
                     lint_rc, lint_out = 0, ""
                     if repo_cfg.lint_cmd.strip():
                         self.store.upsert_pr(ticket_id, pr.id, stage="lint")
-                        lint_rc, lint_out, _ = run_repo_hook(repo_cfg.lint_cmd, handle, timeout=300)
+                        lint_rc, lint_out, _ = run_repo_hook(
+                            repo_cfg.lint_cmd,
+                            handle,
+                            timeout=300,
+                            on_output=self._stream_cb(pr.id, "lint"),
+                        )
                         if lint_rc != 0:
                             lint_log = pr_dir / f"lint-pass-{pass_idx}.log"
                             lint_log.write_text(lint_out + "\n", encoding="utf-8")
@@ -937,7 +962,12 @@ class ForgeEngine:
                     test_rc, test_out = 0, ""
                     if repo_cfg.test_cmd.strip():
                         self.store.upsert_pr(ticket_id, pr.id, stage="test")
-                        test_rc, test_out, _ = run_repo_hook(repo_cfg.test_cmd, handle, timeout=600)
+                        test_rc, test_out, _ = run_repo_hook(
+                            repo_cfg.test_cmd,
+                            handle,
+                            timeout=600,
+                            on_output=self._stream_cb(pr.id, "test"),
+                        )
                         if test_rc != 0:
                             test_log = pr_dir / f"test-pass-{pass_idx}.log"
                             test_log.write_text(test_out + "\n", encoding="utf-8")
@@ -980,6 +1010,7 @@ class ForgeEngine:
                             has_seal=has_seal,
                             remaining_cost_usd=rem_cost,
                             progress=lambda m, _pid=pr.id, _pi=pass_idx, _tp=total_passes: self._say(_pid, f"Pass {_pi}/{_tp}: {m}"),
+                            on_event_factory=lambda step, _pid=pr.id: self._stream_cb(_pid, step),
                         )
                         v_cost = float(ver_res.get("cost_usd") or 0.0)
                         pr_cost += v_cost
@@ -1049,6 +1080,7 @@ class ForgeEngine:
                         env=handle.env,
                         transcript_path=repair_log,
                         max_rate_limit_sleep_sec=self.cfg.factory.max_rate_limit_sleep_sec,
+                        on_event=self._stream_cb(pr.id, f"repair-{repairs_used}"),
                     )
                     pr_cost += rep_hr.cost_usd
                     self.store.add_cost(ticket_id, pr.id, rep_hr.cost_usd)
@@ -1090,6 +1122,7 @@ class ForgeEngine:
                         claude_bin=claude_bin,
                         pr_dir=pr_dir,
                         env=handle.env,
+                        on_event=self._stream_cb(pr.id, "egm-drift"),
                     )
                     d_cost = float(drift_res.get("cost_usd") or 0.0)
                     pr_cost += d_cost

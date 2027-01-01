@@ -321,6 +321,27 @@ ignore_body_prefixes = ["<!-- bot-summary -->"]
             self.assertAlmostEqual(st1["watch_cost_usd"], 0.4)
             self.assertEqual(st1["last_ci_fingerprint"], "abc:ci")
 
+    def test_verbose_flag_before_and_after_subcommand_and_config(self) -> None:
+        from forge.cli import build_parser
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "forge.toml"
+            cfg_p.write_text("[factory]\nverbose = true\n", encoding="utf-8")
+            cfg = load_config(cfg_p)
+            self.assertTrue(cfg.factory.verbose)
+
+            def_p = Path(tmp) / "default.toml"
+            def_p.write_text("[factory]\nmax_parallel_slots = 1\n", encoding="utf-8")
+            self.assertFalse(load_config(def_p).factory.verbose)
+
+        parser = build_parser()
+        ns_before = parser.parse_args(["-v", "resume", "T-1"])
+        self.assertTrue(ns_before.verbose)
+        ns_after = parser.parse_args(["resume", "T-1", "--verbose"])
+        self.assertTrue(ns_after.verbose)
+        ns_default = parser.parse_args(["resume", "T-1"])
+        self.assertFalse(ns_default.verbose)
+
 
 if __name__ == "__main__":
     unittest.main()

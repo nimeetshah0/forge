@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from typing import List
 
-from forge.runner import extract_json_block, run_claude_headless
+from forge.runner import extract_json_block, format_stream_event, run_claude_headless
 
 
 def _write_fake_claude(path: Path, body: str) -> str:
@@ -225,6 +225,93 @@ print(json.dumps({{"type": "result", "result": "ok", "total_cost_usd": 0.01}}), 
             argv = json.loads(argv_log.read_text())
             add_dir_vals = [argv[i + 1] for i, a in enumerate(argv) if a == "--add-dir"]
             self.assertEqual(add_dir_vals, [str(extra.resolve())])
+
+    def test_format_stream_event_and_live_on_event_callback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp) / "repo"
+            wd.mkdir()
+            tool_names: dict = {}
+
+            # Tool uses (Write MUST NOT leak file content)
+            lines = format_stream_event(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": str(wd / "src/a.py"), "offset": 10, "limit": 20}},
+                            {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": str(wd / "src/b.py")}},
+                            {"type": "tool_use", "id": "t3", "name": "Write", "input": {"file_path": str(wd / "src/c.py"), "content": "SECRET_HOLDOUT_BODY"}},
+                            {"type": "tool_use", "id": "t4", "name": "Bash", "input": {"command": "pytest -q\necho second"}},
+                            {"type": "tool_use", "id": "t5", "name": "Grep", "input": {"pattern": "foo", "path": str(wd / "src")}},
+                            {"type": "tool_use", "id": "t6", "name": "Glob", "input": {"pattern": "**/*.py"}},
+                            {"type": "thinking", "thinking": "Checking caller guards first\nmore detail"},
+                            {"type": "text", "text": "Inspecting callers now."},
+                            {"type": "text", "text": '{"big": "' + ("x" * 150) + '"}'},
+                        ]
+                    },
+                },
+                tool_names,
+                workdir=wd,
+            )
+            joined = "\n".join(lines)
+            self.assertIn("-> Read src/a.py:10+20", joined)
+            self.assertIn("-> Edit src/b.py", joined)
+            self.assertIn("-> Write src/c.py", joined)
+            self.assertNotIn("SECRET_HOLDOUT_BODY", joined)
+            self.assertIn("-> Bash: pytest -q", joined)
+            self.assertIn('-> Grep "foo" in src', joined)
+            self.assertIn('-> Glob "**/*.py"', joined)
+            self.assertIn("thinking: Checking caller guards first", joined)
+            self.assertIn("agent: Inspecting callers now.", joined)
+            self.assertIn("agent: <JSON payload,", joined)
+
+            # Tool results: Bash shows last meaningful line, error surfaces, Read success suppressed
+            res_lines = format_stream_event(
+                {
+                    "type": "user",
+                    "message": {
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "t1", "content": "huge file contents"},
+                            {"type": "tool_result", "tool_use_id": "t4", "content": "ok\n4 passed in 0.2s\n----\n"},
+                            {"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": "old_string not found"},
+                        ]
+                    },
+                },
+                tool_names,
+                workdir=wd,
+            )
+            self.assertEqual(res_lines, ["<- Bash: 4 passed in 0.2s", "<- Edit error: old_string not found"])
+
+            # Result & rate_limit
+            self.assertEqual(
+                format_stream_event({"type": "result", "num_turns": 3, "total_cost_usd": 0.42}),
+                ["done: 3 turn(s), $0.42"],
+            )
+            self.assertIn(
+                "rate limited:",
+                format_stream_event({"type": "rate_limit", "message": "429 too many requests"})[0],
+            )
+
+            # Live callback delivery during run_claude_headless
+            bin_p = _write_fake_claude(
+                wd / "claude",
+                """
+import json
+print(json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "u1", "name": "Read", "input": {"file_path": "app.py"}}]}}), flush=True)
+print(json.dumps({"type": "result", "num_turns": 1, "result": "all good", "total_cost_usd": 0.05}), flush=True)
+""",
+            )
+            seen: list = []
+            hr = run_claude_headless(
+                "go",
+                wd,
+                claude_bin=bin_p,
+                max_retries=0,
+                on_event=seen.append,
+            )
+            self.assertTrue(hr.ok)
+            self.assertIn("-> Read app.py", seen)
+            self.assertIn("done: 1 turn(s), $0.05", seen)
 
 
 if __name__ == "__main__":

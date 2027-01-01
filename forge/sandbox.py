@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import os
+import re
+import select
 import shutil
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import ForgeConfig, RepoConfig, build_sanitized_env
 from .store import ForgeStore, safe_slug
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _clip_hook_line(line: str, limit: int = 200) -> str:
+    clean = _ANSI_RE.sub("", line or "").rstrip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 3)].rstrip() + "..."
 
 
 class SandboxError(RuntimeError):
@@ -74,29 +85,112 @@ def format_hook_cmd(template: str, handle: SandboxHandle) -> str:
     return out
 
 
-def run_repo_hook(cmd_template: str, handle: SandboxHandle, timeout: int = 600) -> Tuple[int, str, float]:
+def run_repo_hook(
+    cmd_template: str,
+    handle: SandboxHandle,
+    timeout: int = 600,
+    *,
+    on_output: Optional[Callable[[str], None]] = None,
+) -> Tuple[int, str, float]:
     """Run a deterministic repo hook (setup, autofix, lint, test, teardown) inside the sandbox."""
     if not cmd_template or not cmd_template.strip():
         return 0, "", 0.0
     cmd = format_hook_cmd(cmd_template, handle)
+    cwd = str(handle.worktree_path if handle.worktree_path.is_dir() else handle.repo_cfg.path)
     t0 = time.monotonic()
+    if on_output is None:
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=cwd,
+                env=handle.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+            )
+            out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            return proc.returncode, out, round(time.monotonic() - t0, 2)
+        except subprocess.TimeoutExpired:
+            return 124, f"Hook timed out after {timeout}s: {cmd}", round(time.monotonic() - t0, 2)
+        except OSError as exc:
+            return 127, f"Hook OS error: {exc}", round(time.monotonic() - t0, 2)
+
+    on_output(f"$ {cmd}")
+    deadline = t0 + max(1, int(timeout))
+    collected: List[str] = []
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             shell=True,
-            cwd=str(handle.worktree_path if handle.worktree_path.is_dir() else handle.repo_cfg.path),
+            cwd=cwd,
             env=handle.env,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
+            stderr=subprocess.STDOUT,
         )
-        out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-        return proc.returncode, out, round(time.monotonic() - t0, 2)
-    except subprocess.TimeoutExpired:
-        return 124, f"Hook timed out after {timeout}s: {cmd}", round(time.monotonic() - t0, 2)
     except OSError as exc:
         return 127, f"Hook OS error: {exc}", round(time.monotonic() - t0, 2)
+
+    fd = proc.stdout.fileno() if proc.stdout is not None else -1
+    buf = b""
+    open_fds = [fd] if fd >= 0 else []
+    timed_out = False
+    while open_fds:
+        now = time.monotonic()
+        if now >= deadline:
+            timed_out = True
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            break
+        wait_s = min(0.5, max(0.05, deadline - now))
+        rlist, _, _ = select.select(open_fds, [], [], wait_s)
+        if not rlist:
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            open_fds.clear()
+            break
+        buf += chunk
+        while b"\n" in buf:
+            raw_ln, buf = buf.split(b"\n", 1)
+            line_s = raw_ln.decode("utf-8", errors="replace").rstrip("\r")
+            collected.append(line_s)
+            if line_s.strip():
+                on_output(_clip_hook_line(line_s, 200))
+
+    if buf.strip():
+        tail_s = buf.decode("utf-8", errors="replace").rstrip("\r")
+        collected.append(tail_s)
+        on_output(_clip_hook_line(tail_s, 200))
+
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+
+    if timed_out:
+        return 124, f"Hook timed out after {timeout}s: {cmd}", round(time.monotonic() - t0, 2)
+    try:
+        rc = proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        rc = proc.returncode if proc.returncode is not None else -9
+    return rc, "\n".join(collected).strip(), round(time.monotonic() - t0, 2)
 
 
 class SandboxManager:
@@ -113,6 +207,7 @@ class SandboxManager:
         base_branch: str,
         *,
         base_ref: Optional[str] = None,
+        on_output: Optional[Callable[[str], None]] = None,
     ) -> SandboxHandle:
         if not repo_cfg.path.is_dir():
             raise SandboxError(f"Repo path does not exist: {repo_cfg.path}")
@@ -164,7 +259,7 @@ class SandboxManager:
                 raise SandboxError(f"git worktree add failed: {err or out}")
 
             if repo_cfg.setup_cmd.strip():
-                src, sout, _ = run_repo_hook(repo_cfg.setup_cmd, handle, timeout=600)
+                src, sout, _ = run_repo_hook(repo_cfg.setup_cmd, handle, timeout=600, on_output=on_output)
                 if src != 0:
                     raise SandboxError(f"setup_cmd failed (exit {src}): {sout[-600:]}")
             return handle

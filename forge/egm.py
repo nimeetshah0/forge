@@ -460,6 +460,7 @@ def _run_single_goldfish(
     extra_dirs: Sequence[Path],
     prior_stage_notes: str,
     max_cost_usd: float,
+    on_event: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str, float, Optional[str]]:
     prompt = build_goldfish_review_prompt(
         shortname,
@@ -489,6 +490,7 @@ def _run_single_goldfish(
         env=env,
         transcript_path=transcript,
         max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
+        on_event=on_event,
     )
     if not hr.ok:
         warn = f"{label} failed ({hr.failure_kind}): {hr.failure_message}"
@@ -510,6 +512,7 @@ def run_egm_review_and_resolve(
     env: Dict[str, str],
     mode_override: Optional[str] = None,
     progress_fn: Optional[Callable[[str], None]] = None,
+    on_event_factory: Optional[Callable[[str], Optional[Callable[[str], None]]]] = None,
 ) -> Dict[str, Any]:
     """Run headless EGM Goldfish review (`lean` or `full`) followed by Elephant `egm-resolve`."""
     mode = (mode_override or cfg.egm.mode or "off").strip().lower()
@@ -561,6 +564,7 @@ def run_egm_review_and_resolve(
                     extra_dirs=extra_dirs,
                     prior_stage_notes="",
                     max_cost_usd=per_reviewer_cap,
+                    on_event=on_event_factory(name) if on_event_factory else None,
                 )
                 for name in selected
             ]
@@ -596,6 +600,7 @@ def run_egm_review_and_resolve(
                         extra_dirs=extra_dirs,
                         prior_stage_notes=stage_prior,
                         max_cost_usd=per_reviewer_cap,
+                        on_event=on_event_factory(f"{stage_name}-{name}") if on_event_factory else None,
                     )
                     for name in reviewers
                 ]
@@ -646,6 +651,7 @@ def run_egm_review_and_resolve(
         env=env,
         transcript_path=resolve_log,
         max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
+        on_event=on_event_factory("resolve") if on_event_factory else None,
     )
     total_cost += res_hr.cost_usd
     if res_hr.ok:
@@ -705,6 +711,7 @@ def run_egm_drift_check(
     claude_bin: str,
     pr_dir: Path,
     env: Dict[str, str],
+    on_event: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Run an optional post-PR EGM drift check comparing the diff against `design.md`."""
     plugin_dir = discover_egm_plugin_dir(cfg.egm.plugin_dir)
@@ -724,6 +731,7 @@ def run_egm_drift_check(
         env=env,
         transcript_path=drift_log,
         max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
+        on_event=on_event,
     )
     text = (hr.text or "").strip() if hr.ok else f"Drift check failed ({hr.failure_kind}): {hr.failure_message}"
     drift_md_path.write_text(f"# EGM Drift Check — `{pr.id}`\n\n{text}\n", encoding="utf-8")

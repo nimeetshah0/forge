@@ -1069,6 +1069,87 @@ print(json.dumps({{"type": "result", "result": "SEALED", "total_cost_usd": 0.05,
             self.assertEqual(v_res["vrr_stop"]["decision"], "STOP_STALLED")
             self.assertIn("SCOPE_NOT_FOUND", v_res["code_blockers"][0])
 
+    def test_verbose_mode_streams_agent_and_hook_output_and_json_suppresses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            repo = root / "app"
+            bare = root / "app.git"
+            _git(root, "init", "--bare", str(bare))
+            repo.mkdir(parents=True)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Forge Test")
+            (repo / "app.py").write_text("x = 0\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "initial")
+            _git(repo, "remote", "add", "origin", str(bare))
+            _git(repo, "push", "-u", "origin", "main")
+
+            claude_bin = _write_exec(
+                root / "fake_claude",
+                """import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+print(json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": "app.py"}}]}}), flush=True)
+(Path.cwd() / "app.py").write_text("x = 1\\n", encoding="utf-8")
+print(json.dumps({"type": "result", "num_turns": 1, "result": "updated app.py", "total_cost_usd": 0.05}), flush=True)
+""",
+            )
+            cfg_path = root / "forge.toml"
+            cfg_path.write_text(
+                f"""
+[factory]
+max_parallel_slots = 1
+local_only = true
+state_dir = "{state_dir}"
+claude_bin = "{claude_bin}"
+
+[repos.app]
+path = "{repo}"
+base_branch = "main"
+lint_cmd = "echo LINT_STREAM_OK"
+test_cmd = "echo TEST_STREAM_OK"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            store = ForgeStore(cfg.resolved_state_dir)
+            from forge.planner import PlanPR as _PR, TicketPlan as _TP
+            plan = _TP(
+                ticket_id="T-VERB",
+                title="Verbose check",
+                summary="Check live streaming",
+                prs=[_PR(id="pr-1", repo="app", title="Update x", target_files=["app.py"])],
+            )
+            store.upsert_run("T-VERB", status="RUNNING", plan_json=json.dumps(plan.to_dict()))
+            store.upsert_pr("T-VERB", "pr-1", repo_name="app", title="Update x", status="PENDING", stage="planned", branch_name="forge/t-verb-pr-1")
+
+            # Verbose ON streams tool calls + lint/test stdout
+            verbose_lines: list = []
+            eng_v = ForgeEngine(cfg, store, progress_fn=verbose_lines.append, verbose=True)
+            res_v = eng_v._execute_dag("T-VERB", plan, "", {})
+            self.assertTrue(res_v["ok"], res_v)
+            joined_v = "\n".join(verbose_lines)
+            self.assertIn("[pr-1:impl]", joined_v)
+            self.assertIn("-> Edit app.py", joined_v)
+            self.assertIn("[pr-1:lint]", joined_v)
+            self.assertIn("LINT_STREAM_OK", joined_v)
+            self.assertIn("[pr-1:test]", joined_v)
+            self.assertIn("TEST_STREAM_OK", joined_v)
+
+            # Verbose OFF stays concise TLDR only
+            _git(repo, "branch", "-D", "forge/t-verb-pr-1")
+            store.upsert_pr("T-VERB", "pr-1", status="PENDING", stage="planned", repair_pass=0)
+            quiet_lines: list = []
+            eng_q = ForgeEngine(cfg, store, progress_fn=quiet_lines.append, verbose=False)
+            res_q = eng_q._execute_dag("T-VERB", plan, "", {})
+            self.assertTrue(res_q["ok"], res_q)
+            joined_q = "\n".join(quiet_lines)
+            self.assertNotIn("-> Edit app.py", joined_q)
+            self.assertNotIn("LINT_STREAM_OK", joined_q)
+            self.assertNotIn("TEST_STREAM_OK", joined_q)
+
 
 if __name__ == "__main__":
     unittest.main()

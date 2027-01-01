@@ -96,6 +96,7 @@ def seal_repo_holdouts(
     env: Dict[str, str],
     run_dir: Path,
     base_ref: Optional[str] = None,
+    on_event: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Initialize eval brief once per repo and invoke clean-room eval-author to seal holdouts."""
     eff_base = base_ref or repo_cfg.base_branch
@@ -154,6 +155,7 @@ def seal_repo_holdouts(
         env=env,
         transcript_path=run_dir / f"seal-{repo_cfg.name}.jsonl",
         max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
+        on_event=on_event,
     )
     seal_path = Path(sealed_dir).parent.parent / "eval_seal.json"
     seal_data: Dict[str, Any] = {}
@@ -277,6 +279,7 @@ def run_verigate_pass(
     has_seal: bool,
     remaining_cost_usd: float,
     progress: Optional[Callable[[str], None]] = None,
+    on_event_factory: Optional[Callable[[str], Optional[Callable[[str], None]]]] = None,
 ) -> Dict[str, Any]:
     """Execute one full lean Verigate verification pass against the current PR worktree."""
     def _emit(msg: str) -> None:
@@ -387,6 +390,7 @@ def run_verigate_pass(
                     env=env,
                     transcript_path=pr_dir / f"skeptic-pass-{pass_num}.jsonl",
                     max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
+                    on_event=on_event_factory("skeptic") if on_event_factory else None,
                 )
                 total_cost += s_hr.cost_usd
                 if s_hr.ok and s_hr.text.strip():
@@ -422,6 +426,7 @@ def run_verigate_pass(
             env=env,
             transcript_path=pr_dir / f"catch-writer-pass-{pass_num}.jsonl",
             max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
+            on_event=on_event_factory("catch") if on_event_factory else None,
         )
         total_cost += c_hr.cost_usd
         parsed_cands = extract_json_block(c_hr.text, expect="any") if c_hr.ok else None

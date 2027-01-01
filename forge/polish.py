@@ -133,6 +133,7 @@ def run_polish_stage(
     pr_dir: Path,
     env: Dict[str, str],
     progress: Optional[Callable[[str], None]] = None,
+    on_event_factory: Optional[Callable[[str], Optional[Callable[[str], None]]]] = None,
 ) -> Dict[str, Any]:
     """Run optional Simplify + Over-Engineering passes after implement and before verification."""
     do_simplify = bool(cfg.polish.simplify)
@@ -176,6 +177,7 @@ def run_polish_stage(
             env=env,
             transcript_path=simp_log,
             max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
+            on_event=on_event_factory("simplify") if on_event_factory else None,
         )
         total_cost += s_hr.cost_usd
         if s_hr.ok:
@@ -207,6 +209,7 @@ def run_polish_stage(
             env=env,
             transcript_path=rev_log,
             max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
+            on_event=on_event_factory("overeng-review") if on_event_factory else None,
         )
         total_cost += rev_hr.cost_usd
         if not rev_hr.ok:
@@ -235,6 +238,7 @@ def run_polish_stage(
                     env=env,
                     transcript_path=app_log,
                     max_rate_limit_sleep_sec=cfg.factory.max_rate_limit_sleep_sec,
+                    on_event=on_event_factory("overeng-apply") if on_event_factory else None,
                 )
                 total_cost += app_hr.cost_usd
                 if app_hr.ok:

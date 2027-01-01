@@ -32,6 +32,8 @@ stall_timeout_sec = 300
 job_timeout_sec = 1800
 # Branch prefix for created PR branches (e.g. "your-initials" -> your-initials/<ticket>-pr-1)
 branch_prefix = "forge"
+# Stream live agent tool calls and hook output (also available via -v / --verbose)
+verbose = false
 # Optional scoped MCP config (defaults to empty so global MCPs never leak in)
 # mcp_config = "/path/to/scoped-mcp.json"
 
@@ -95,8 +97,10 @@ def _make_engine(args: argparse.Namespace) -> ForgeEngine:
     if args.state_dir:
         cfg.factory.state_dir = args.state_dir
     store = ForgeStore(cfg.resolved_state_dir)
-    progress_fn = None if getattr(args, "json", False) else (lambda msg: print(msg, file=sys.stderr, flush=True))
-    return ForgeEngine(cfg, store, progress_fn=progress_fn)
+    is_json = bool(getattr(args, "json", False))
+    progress_fn = None if is_json else (lambda msg: print(msg, file=sys.stderr, flush=True))
+    verbose = (bool(getattr(args, "verbose", False)) or cfg.factory.verbose) and not is_json
+    return ForgeEngine(cfg, store, progress_fn=progress_fn, verbose=verbose)
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -123,6 +127,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "configPath": str(cfg.config_path) if cfg.config_path else None,
         "stateDir": str(cfg.resolved_state_dir),
+        "verbose": cfg.factory.verbose,
         "git": shutil.which("git"),
         "gh": discover_gh_bin(cfg.factory),
         "claude": discover_claude_bin(cfg.factory),
@@ -345,10 +350,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="forge", description="Local zero-infra multi-PR software factory.")
     p.add_argument("--config", default=None, help="Path to forge.toml / forge.json")
     p.add_argument("--state-dir", default=None, help="Override state directory (default: ~/.local/share/forge)")
+    p.add_argument("-v", "--verbose", action="store_true", default=False, help="Stream live agent tool calls and hook output.")
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", default=argparse.SUPPRESS, help="Path to forge.toml / forge.json")
     common.add_argument("--state-dir", default=argparse.SUPPRESS, help="Override state directory (default: ~/.local/share/forge)")
+    common.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help="Stream live agent tool calls and hook output.")
 
     sub = p.add_subparsers(dest="command", required=True)
 

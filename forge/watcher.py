@@ -420,11 +420,19 @@ def _run_fix_and_validate(
     transcript_path: Path,
     gh_bin: Optional[str],
     claude_bin: str,
+    stage_label: str = "watch-fix",
 ) -> Dict[str, Any]:
     """Open an isolated single-writer worktree, apply fix, validate, and push only if green."""
     handle: Optional[SandboxHandle] = None
     try:
-        handle = engine.sandboxes.open_sandbox(ticket_id, pr.id, repo_cfg, branch_name, base_branch)
+        handle = engine.sandboxes.open_sandbox(
+            ticket_id,
+            pr.id,
+            repo_cfg,
+            branch_name,
+            base_branch,
+            on_output=engine._stream_cb(pr.id, f"{stage_label}:setup"),
+        )
         hr = run_claude_headless(
             prompt,
             handle.worktree_path,
@@ -440,20 +448,36 @@ def _run_fix_and_validate(
             env=handle.env,
             transcript_path=transcript_path,
             max_rate_limit_sleep_sec=engine.cfg.factory.max_rate_limit_sleep_sec,
+            on_event=engine._stream_cb(pr.id, stage_label),
         )
         if not hr.ok:
             return {"ok": False, "pushed": False, "cost_usd": hr.cost_usd, "error": f"fix failed ({hr.failure_kind}): {hr.failure_message}"}
 
         if repo_cfg.autofix_cmd.strip():
-            run_repo_hook(repo_cfg.autofix_cmd, handle, timeout=180)
+            run_repo_hook(
+                repo_cfg.autofix_cmd,
+                handle,
+                timeout=180,
+                on_output=engine._stream_cb(pr.id, f"{stage_label}:autofix"),
+            )
         committed, sha = commit_all(handle.worktree_path, commit_msg)
 
         lint_rc, lint_out = 0, ""
         if repo_cfg.lint_cmd.strip():
-            lint_rc, lint_out, _ = run_repo_hook(repo_cfg.lint_cmd, handle, timeout=300)
+            lint_rc, lint_out, _ = run_repo_hook(
+                repo_cfg.lint_cmd,
+                handle,
+                timeout=300,
+                on_output=engine._stream_cb(pr.id, f"{stage_label}:lint"),
+            )
         test_rc, test_out = 0, ""
         if repo_cfg.test_cmd.strip():
-            test_rc, test_out, _ = run_repo_hook(repo_cfg.test_cmd, handle, timeout=600)
+            test_rc, test_out, _ = run_repo_hook(
+                repo_cfg.test_cmd,
+                handle,
+                timeout=600,
+                on_output=engine._stream_cb(pr.id, f"{stage_label}:test"),
+            )
 
         if lint_rc != 0 or test_rc != 0:
             err_parts: List[str] = []
@@ -633,6 +657,7 @@ def watch_ticket_once(engine: Any, ticket_id: str) -> Dict[str, Any]:
                     env=build_sanitized_env(repo_cfg),
                     transcript_path=pr_dir / f"watch-triage-{cycle_num}.jsonl",
                     max_rate_limit_sleep_sec=engine.cfg.factory.max_rate_limit_sleep_sec,
+                    on_event=engine._stream_cb(pr_id, f"watch-triage-{cycle_num}"),
                 )
                 cycle_cost += tri_hr.cost_usd
                 engine.store.add_cost(ticket_id, pr_id, tri_hr.cost_usd)
@@ -684,6 +709,7 @@ def watch_ticket_once(engine: Any, ticket_id: str) -> Dict[str, Any]:
                         transcript_path=pr_dir / f"watch-fix-{cycle_num}.jsonl",
                         gh_bin=gh_bin,
                         claude_bin=claude_bin,
+                        stage_label=f"watch-fix-{cycle_num}",
                     )
                     f_cost = float(fix_res.get("cost_usd") or 0.0)
                     cycle_cost += f_cost
@@ -796,6 +822,7 @@ def watch_ticket_once(engine: Any, ticket_id: str) -> Dict[str, Any]:
                     transcript_path=pr_dir / f"watch-ci-fix-{cycle_num}.jsonl",
                     gh_bin=gh_bin,
                     claude_bin=claude_bin,
+                    stage_label=f"watch-ci-{cycle_num}",
                 )
                 c_cost = float(ci_res.get("cost_usd") or 0.0)
                 cycle_cost += c_cost

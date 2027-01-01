@@ -106,6 +106,7 @@ class FactorySettings:
     gh_user: Optional[str] = None
     gh_hostname: Optional[str] = None
     branch_prefix: str = "forge"
+    verbose: bool = False
 
 
 @dataclass
@@ -464,6 +465,7 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         gh_user=str(f_raw["gh_user"]).strip() if f_raw.get("gh_user") and str(f_raw["gh_user"]).strip() else None,
         gh_hostname=str(f_raw["gh_hostname"]).strip() if f_raw.get("gh_hostname") and str(f_raw["gh_hostname"]).strip() else None,
         branch_prefix=_clean_branch_prefix(f_raw.get("branch_prefix"), "forge"),
+        verbose=bool(f_raw.get("verbose", False)),
     )
 
     t_raw = data.get("tracker") if isinstance(data.get("tracker"), dict) else {}
