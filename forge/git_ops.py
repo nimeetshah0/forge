@@ -194,7 +194,6 @@ def create_or_update_draft_pr(
     head_branch: str,
     title: str,
     body: str,
-    labels: Sequence[str] = (),
     local_only: bool = False,
     gh_user: Optional[str] = None,
     gh_hostname: Optional[str] = None,
@@ -247,8 +246,6 @@ def create_or_update_draft_pr(
             if existing is not None and existing.get("state") == "OPEN":
                 num = int(existing["number"])
                 edit_args = ["pr", "edit", str(num), "--title", title, "--body-file", str(tmp_body), "--base", base_branch]
-                for lbl in labels:
-                    edit_args.extend(["--add-label", lbl])
                 rc_ed, _, err_ed = _run_gh(repo_or_worktree, gh_bin, edit_args)
                 return {
                     "ok": rc_ed == 0,
@@ -268,8 +265,6 @@ def create_or_update_draft_pr(
                 "--title", title,
                 "--body-file", str(tmp_body),
             ]
-            for lbl in labels:
-                create_args.extend(["--label", lbl])
             rc_cr, out_cr, err_cr = _run_gh(repo_or_worktree, gh_bin, create_args, timeout=90)
             if rc_cr != 0:
                 return {"ok": False, "skipped": False, "pr_number": None, "pr_url": None, "base": base_branch, "error": err_cr or out_cr}

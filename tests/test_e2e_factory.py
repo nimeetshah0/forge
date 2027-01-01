@@ -915,6 +915,7 @@ branch_prefix = "dev"
             create_call = next(c for c in gh_calls if c[:2] == ["pr", "create"])
             self.assertEqual(create_call[create_call.index("--base") + 1], "main")
             self.assertEqual(create_call[create_call.index("--head") + 1], "dev/ticket-960-pr-1")
+            self.assertNotIn("--label", create_call)
 
 
 if __name__ == "__main__":

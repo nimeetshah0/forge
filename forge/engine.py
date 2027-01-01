@@ -1134,7 +1134,6 @@ class ForgeEngine:
                     repair_passes=repairs_used,
                     drift_md=drift_md,
                 )
-                labels = ("needs-human",) if not passed_all else ()
                 pr_res = create_or_update_draft_pr(
                     repo_cfg.path,
                     gh_bin=gh_bin,
@@ -1142,7 +1141,6 @@ class ForgeEngine:
                     head_branch=branch_name,
                     title=f"[{ticket_id}] {pr.title}",
                     body=pr_body,
-                    labels=labels,
                     local_only=self.cfg.factory.local_only,
                     gh_user=repo_cfg.gh_user,
                     gh_hostname=repo_cfg.gh_hostname,
