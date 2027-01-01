@@ -26,6 +26,9 @@ DEFAULT_STRIP_ENV = [
 
 DEFAULT_ALLOWED_TOOLS = ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
 
+DEFAULT_NOTIFY_MESSAGE = ":github: {repo_title}: <{pr_url}|{pr_title}>"
+DEFAULT_POSTED_MARKER = "<!-- forge-review-notified: true -->"
+
 DEFAULT_EGM_LEAN_REVIEWERS = [
     "codebase_details",
     "implementation_readiness",
@@ -129,6 +132,8 @@ class RepoConfig:
     gh_user: Optional[str] = None
     gh_hostname: Optional[str] = None
     branch_prefix: Optional[str] = None
+    mark_ready: Optional[bool] = None
+    notify_channel: Optional[str] = None
 
 
 @dataclass
@@ -150,6 +155,17 @@ class PolishConfig:
 
 
 @dataclass
+class DeliveryConfig:
+    mark_ready: bool = False
+    stack_policy: str = "all"
+    notify_channel: str = ""
+    notify_message: str = DEFAULT_NOTIFY_MESSAGE
+    notify_cmd: str = ""
+    slack_webhook_url: str = ""
+    posted_marker: str = DEFAULT_POSTED_MARKER
+
+
+@dataclass
 class ForgeConfig:
     config_path: Optional[Path]
     factory: FactorySettings
@@ -157,6 +173,7 @@ class ForgeConfig:
     repos: Dict[str, RepoConfig] = field(default_factory=dict)
     egm: EgmConfig = field(default_factory=EgmConfig)
     polish: PolishConfig = field(default_factory=PolishConfig)
+    delivery: DeliveryConfig = field(default_factory=DeliveryConfig)
 
     @property
     def resolved_state_dir(self) -> Path:
@@ -445,6 +462,26 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         poll_cmd=str(t_raw.get("poll_cmd") or ""),
     )
 
+    d_raw = data.get("delivery") if isinstance(data.get("delivery"), dict) else {}
+    stack_policy = str(d_raw.get("stack_policy") or "all").strip().lower()
+    if stack_policy not in ("all", "root_only"):
+        raise ValueError(
+            f"Invalid delivery.stack_policy: {stack_policy!r} (expected 'all' or 'root_only')"
+        )
+    delivery = DeliveryConfig(
+        mark_ready=bool(d_raw.get("mark_ready", False)),
+        stack_policy=stack_policy,
+        notify_channel=str(d_raw.get("notify_channel") or "").strip(),
+        notify_message=str(d_raw.get("notify_message") or DEFAULT_NOTIFY_MESSAGE),
+        notify_cmd=str(d_raw.get("notify_cmd") or "").strip(),
+        slack_webhook_url=str(d_raw.get("slack_webhook_url") or "").strip(),
+        posted_marker=str(
+            DEFAULT_POSTED_MARKER
+            if d_raw.get("posted_marker") is None
+            else d_raw.get("posted_marker")
+        ).strip(),
+    )
+
     repos: Dict[str, RepoConfig] = {}
     r_raw = data.get("repos") if isinstance(data.get("repos"), dict) else {}
     for rname, rinfo in r_raw.items():
@@ -481,6 +518,12 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
             gh_user=repo_gh_user,
             gh_hostname=repo_gh_host,
             branch_prefix=_clean_branch_prefix(rinfo.get("branch_prefix"), factory.branch_prefix),
+            mark_ready=bool(rinfo["mark_ready"]) if "mark_ready" in rinfo else delivery.mark_ready,
+            notify_channel=(
+                str(rinfo["notify_channel"]).strip()
+                if rinfo.get("notify_channel") is not None
+                else delivery.notify_channel
+            ),
         )
 
     e_raw = data.get("egm") if isinstance(data.get("egm"), dict) else {}
@@ -506,7 +549,15 @@ def load_config(path: Optional[Path] = None, cwd: Optional[Path] = None) -> Forg
         max_cost_usd=max(0.1, float(p_raw.get("max_cost_usd", 1.5))),
     )
 
-    return ForgeConfig(config_path=cfg_path, factory=factory, tracker=tracker, repos=repos, egm=egm, polish=polish)
+    return ForgeConfig(
+        config_path=cfg_path,
+        factory=factory,
+        tracker=tracker,
+        repos=repos,
+        egm=egm,
+        polish=polish,
+        delivery=delivery,
+    )
 
 
 def build_sanitized_env(repo: RepoConfig, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:

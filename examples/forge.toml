@@ -41,6 +41,15 @@ overengineering = true
 # model = ""  # optional model override for polish passes
 max_cost_usd = 1.5
 
+[delivery]
+# Opt-in: mark passing PRs ready for review and post once to a Slack/review channel
+mark_ready = false
+stack_policy = "all"   # "all" or "root_only" (mark/post children after parent merges + sync)
+notify_channel = "#code-reviews"
+# notify_cmd = "uv run /path/to/slack_send.py {channel} {message}"
+# slack_webhook_url = "$SLACK_WEBHOOK_URL"
+notify_message = ":github: {repo_title}: <{pr_url}|{pr_title}>"
+
 [repos.backend]
 path = "../my-backend"
 base_branch = "main"

@@ -32,6 +32,11 @@ def has_origin_remote(repo_path: Path) -> bool:
     return rc == 0 and "origin" in out.splitlines()
 
 
+def get_origin_url(repo_path: Path) -> str:
+    rc, out, _ = _run_git(repo_path, "remote", "get-url", "origin")
+    return out.strip() if rc == 0 else ""
+
+
 def branch_exists(repo_path: Path, branch: str) -> bool:
     rc, _, _ = _run_git(repo_path, "rev-parse", "--verify", f"refs/heads/{branch}")
     return rc == 0
@@ -337,6 +342,103 @@ def retarget_pr_base(
             return False, auth_msg
         rc, out, err = _run_gh(repo_path, gh_bin, ["pr", "edit", str(pr_number), "--base", new_base])
     return rc == 0, err or out
+
+
+def mark_pr_ready(
+    repo_path: Path,
+    gh_bin: Optional[str],
+    pr_number: Optional[int],
+    *,
+    local_only: bool = False,
+    gh_user: Optional[str] = None,
+    gh_hostname: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Mark a Draft PR ready for human review via `gh pr ready`."""
+    if local_only or not gh_bin or not pr_number:
+        return False, "skipped (local_only or missing gh/pr_number)"
+    with _REMOTE_AUTH_LOCK:
+        ok_auth, auth_msg = switch_gh_auth(gh_bin, gh_user, gh_hostname=gh_hostname, cwd=repo_path)
+        if not ok_auth:
+            return False, auth_msg
+        rc, out, err = _run_gh(repo_path, gh_bin, ["pr", "ready", str(pr_number)], timeout=60)
+    if rc != 0:
+        return False, f"gh pr ready failed: {err or out}"
+    return True, "marked ready"
+
+
+def get_pr_body(
+    repo_path: Path,
+    gh_bin: Optional[str],
+    pr_number: Optional[int],
+    *,
+    gh_user: Optional[str] = None,
+    gh_hostname: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Fetch a PR's current markdown body via `gh pr view --json body`."""
+    if not gh_bin or not pr_number:
+        return False, ""
+    with _REMOTE_AUTH_LOCK:
+        ok_auth, _ = switch_gh_auth(gh_bin, gh_user, gh_hostname=gh_hostname, cwd=repo_path)
+        if not ok_auth:
+            return False, ""
+        rc, out, _ = _run_gh(repo_path, gh_bin, ["pr", "view", str(pr_number), "--json", "body"])
+    if rc == 0 and out.startswith("{"):
+        try:
+            return True, str(json.loads(out).get("body") or "")
+        except json.JSONDecodeError:
+            pass
+    return False, ""
+
+
+def append_pr_body_marker(
+    repo_path: Path,
+    gh_bin: Optional[str],
+    pr_number: Optional[int],
+    marker: str,
+    *,
+    gh_user: Optional[str] = None,
+    gh_hostname: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Idempotently append an HTML marker line to a PR body via `gh pr edit`."""
+    if not marker or not gh_bin or not pr_number:
+        return True, "skipped"
+    ok_get, body = get_pr_body(
+        repo_path,
+        gh_bin,
+        pr_number,
+        gh_user=gh_user,
+        gh_hostname=gh_hostname,
+    )
+    if not ok_get:
+        return False, "could not read PR body to append marker"
+    if marker in body:
+        return True, "marker already present"
+    updated = (body.rstrip() + "\n\n" + marker + "\n") if body.strip() else (marker + "\n")
+    tmp_body: Optional[Path] = None
+    try:
+        fd, raw_p = tempfile.mkstemp(prefix="forge-pr-marker-", suffix=".md")
+        tmp_body = Path(raw_p)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(updated)
+        with _REMOTE_AUTH_LOCK:
+            ok_auth, auth_msg = switch_gh_auth(gh_bin, gh_user, gh_hostname=gh_hostname, cwd=repo_path)
+            if not ok_auth:
+                return False, auth_msg
+            rc, out, err = _run_gh(
+                repo_path,
+                gh_bin,
+                ["pr", "edit", str(pr_number), "--body-file", str(tmp_body)],
+                timeout=60,
+            )
+        if rc != 0:
+            return False, f"gh pr edit marker failed: {err or out}"
+        return True, "marker appended"
+    finally:
+        if tmp_body is not None and tmp_body.exists():
+            try:
+                tmp_body.unlink()
+            except OSError:
+                pass
 
 
 def rebase_branch_onto(

@@ -246,6 +246,41 @@ branch_prefix = ""
             self.assertEqual(_branch_name_for("ENG-42", "pr-2", prefix=cfg.repos["web"].branch_prefix), "team/eng-42-pr-2")
             self.assertEqual(_branch_name_for("ENG-42", "pr-3", prefix=cfg.repos["bare"].branch_prefix), "eng-42-pr-3")
 
+    def test_delivery_config_parsing_and_repo_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "forge.toml"
+            cfg_p.write_text(
+                """
+[delivery]
+mark_ready = true
+stack_policy = "root_only"
+notify_channel = "#code-reviews"
+notify_cmd = "echo {channel} {message}"
+
+[repos.api]
+path = "./api"
+
+[repos.web]
+path = "./web"
+mark_ready = false
+notify_channel = "#web-reviews"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_p)
+            self.assertTrue(cfg.delivery.mark_ready)
+            self.assertEqual(cfg.delivery.stack_policy, "root_only")
+            self.assertEqual(cfg.delivery.notify_channel, "#code-reviews")
+            self.assertTrue(cfg.repos["api"].mark_ready)
+            self.assertEqual(cfg.repos["api"].notify_channel, "#code-reviews")
+            self.assertFalse(cfg.repos["web"].mark_ready)
+            self.assertEqual(cfg.repos["web"].notify_channel, "#web-reviews")
+
+            bad_p = Path(tmp) / "bad.toml"
+            bad_p.write_text('[delivery]\nstack_policy = "invalid"\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(bad_p)
+
 
 if __name__ == "__main__":
     unittest.main()

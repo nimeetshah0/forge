@@ -57,6 +57,15 @@ overengineering = true
 # model = ""  # optional override for polish passes
 max_cost_usd = 1.5
 
+[delivery]
+# Opt-in: mark passing PRs ready for review and post to a review channel
+mark_ready = false
+stack_policy = "all"   # "all" or "root_only" (wait until parent merges to ready/post children)
+notify_channel = ""
+# notify_cmd = "uv run /path/to/slack_send.py {channel} {message}"
+# slack_webhook_url = "$SLACK_WEBHOOK_URL"
+notify_message = ":github: {repo_title}: <{pr_url}|{pr_title}>"
+
 [repos.app]
 path = "."
 base_branch = "main"
@@ -120,6 +129,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "overengineering": cfg.polish.overengineering,
             "model": cfg.polish.model,
         },
+        "delivery": {
+            "markReady": cfg.delivery.mark_ready,
+            "stackPolicy": cfg.delivery.stack_policy,
+            "notifyChannel": cfg.delivery.notify_channel or None,
+            "hasNotifier": bool(cfg.delivery.notify_cmd or cfg.delivery.slack_webhook_url),
+        },
         "repos": sorted(cfg.repos.keys()),
     }
     if args.json:
@@ -135,6 +150,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"verigate: {payload['verigate'] or 'not found'}")
         print(f"EGM:      mode={cfg.egm.mode} plugin={payload['egm']['pluginDir'] or 'built-in fallback'}")
         print(f"Polish:   simplify={cfg.polish.simplify} overengineering={cfg.polish.overengineering}")
+        print(f"Delivery: mark_ready={cfg.delivery.mark_ready} stack_policy={cfg.delivery.stack_policy} channel={cfg.delivery.notify_channel or '-'}")
         print(f"Repos:    {', '.join(payload['repos']) or '(none)'}")
     return 0
 
@@ -165,11 +181,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _apply_delivery_overrides(eng: ForgeEngine, args: argparse.Namespace) -> None:
+    if getattr(args, "mark_ready", False):
+        eng.cfg.delivery.mark_ready = True
+        for rcfg in eng.cfg.repos.values():
+            rcfg.mark_ready = True
+    ch = getattr(args, "notify_channel", None)
+    if ch is not None:
+        eng.cfg.delivery.notify_channel = ch.strip()
+        for rcfg in eng.cfg.repos.values():
+            rcfg.notify_channel = ch.strip()
+
+
 def _cmd_approve(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
     if args.no_polish:
         eng.cfg.polish.simplify = False
         eng.cfg.polish.overengineering = False
+    _apply_delivery_overrides(eng, args)
     res = eng.approve_ticket(
         args.ticket_id,
         answers=args.answers or "",
@@ -191,6 +220,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     if args.no_polish:
         eng.cfg.polish.simplify = False
         eng.cfg.polish.overengineering = False
+    _apply_delivery_overrides(eng, args)
     res = eng.resume_ticket(args.ticket_id)
     if args.json:
         print(json.dumps(res, indent=2))
@@ -203,6 +233,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
 
 def _cmd_sync(args: argparse.Namespace) -> int:
     eng = _make_engine(args)
+    _apply_delivery_overrides(eng, args)
     res = eng.sync_ticket(args.ticket_id)
     if args.json:
         print(json.dumps(res, indent=2))
@@ -310,15 +341,21 @@ def build_parser() -> argparse.ArgumentParser:
     c_app.add_argument("--skip-seal", action="store_true")
     c_app.add_argument("--no-reconcile", action="store_true", help="Skip rewriting plan.json from approval answers before sealing.")
     c_app.add_argument("--no-polish", action="store_true", help="Skip post-implement simplify and over-engineering passes.")
+    c_app.add_argument("--mark-ready", action="store_true", help="Mark passing PRs ready for review (overrides [delivery].mark_ready).")
+    c_app.add_argument("--notify-channel", default=None, help="Override [delivery].notify_channel for review notifications.")
     c_app.add_argument("--json", action="store_true")
 
     c_res = sub.add_parser("resume", parents=[common], help="Resume a blocked or interrupted ticket run.")
     c_res.add_argument("ticket_id")
     c_res.add_argument("--no-polish", action="store_true", help="Skip post-implement simplify and over-engineering passes.")
+    c_res.add_argument("--mark-ready", action="store_true", help="Mark passing PRs ready for review (overrides [delivery].mark_ready).")
+    c_res.add_argument("--notify-channel", default=None, help="Override [delivery].notify_channel for review notifications.")
     c_res.add_argument("--json", action="store_true")
 
     c_sync = sub.add_parser("sync", parents=[common], help="Detect merged parent PRs, rebase stacked children, and rebase Verigate seals.")
     c_sync.add_argument("ticket_id")
+    c_sync.add_argument("--mark-ready", action="store_true", help="Mark rebased root PRs ready for review (when stack_policy='root_only').")
+    c_sync.add_argument("--notify-channel", default=None, help="Override [delivery].notify_channel for review notifications.")
     c_sync.add_argument("--json", action="store_true")
 
     c_st = sub.add_parser("status", parents=[common], help="Show status of all runs or a single ticket.")

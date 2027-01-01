@@ -23,6 +23,7 @@ from .egm import (
     run_egm_drift_check,
     run_egm_review_and_resolve,
 )
+from .notify import finalize_ready_and_notify
 from .git_ops import (
     branch_exists,
     commit_all,
@@ -55,6 +56,9 @@ from .sandbox import SandboxError, SandboxHandle, SandboxManager, run_repo_hook
 from .store import ForgeStore, safe_slug
 from .tracker import TrackerAdapter
 from .verifier import rebase_repo_seal, run_verigate_pass, seal_repo_holdouts
+
+
+_OPEN_PR_STATUSES = ("DRAFT_OPEN", "READY_OPEN")
 
 
 _DELIVERY_BLOCKER_PREFIXES = (
@@ -732,7 +736,7 @@ class ForgeEngine:
                         self._log(ticket_id, "error", "error", f"{pid} crashed: {exc}", pr_id=pid)
 
         final_rows = self.store.list_prs(ticket_id)
-        all_ok = all(r["status"] in ("DRAFT_OPEN", "MERGED") for r in final_rows)
+        all_ok = all(r["status"] in ("DRAFT_OPEN", "READY_OPEN", "MERGED") for r in final_rows)
         any_blocked = any(r["status"] in ("BLOCKED", "FAILED") for r in final_rows)
         run_status = "COMPLETED" if all_ok else ("BLOCKED" if any_blocked else "PAUSED_APPROVAL")
         run_row = self.store.upsert_run(ticket_id, status=run_status, error="")
@@ -1150,11 +1154,52 @@ class ForgeEngine:
 
             pr_ok = passed_all and ok_push and bool(pr_res.get("ok") or pr_res.get("skipped"))
             pr_status = "DRAFT_OPEN" if pr_ok else "BLOCKED"
+            if pr_ok and not pr_res.get("skipped") and pr_res.get("pr_number"):
+                is_root = same_repo_parent(pr, plan) is None
+                fin = finalize_ready_and_notify(
+                    repo_cfg=repo_cfg,
+                    cfg=self.cfg,
+                    gh_bin=gh_bin,
+                    pr_number=pr_res.get("pr_number"),
+                    pr_url=str(pr_res.get("pr_url") or ""),
+                    pr_title=f"[{ticket_id}] {pr.title}",
+                    ticket_id=ticket_id,
+                    pr_id=pr.id,
+                    branch=branch_name,
+                    base_branch=base_branch,
+                    is_root=is_root,
+                    env=handle.env if handle is not None else build_sanitized_env(repo_cfg),
+                )
+                if fin.get("ready"):
+                    pr_status = "READY_OPEN"
+                    self._log(
+                        ticket_id,
+                        "ready",
+                        "info",
+                        f"Marked PR #{pr_res['pr_number']} ready for review",
+                        pr_id=pr.id,
+                    )
+                    self._say(pr.id, f"Marked PR #{pr_res['pr_number']} ready for review")
+                if fin.get("notified"):
+                    ch_label = fin.get("channel") or "review channel"
+                    self._log(
+                        ticket_id,
+                        "notify",
+                        "info",
+                        f"Posted PR #{pr_res['pr_number']} to {ch_label}",
+                        pr_id=pr.id,
+                    )
+                    self._say(pr.id, f"Posted PR #{pr_res['pr_number']} to {ch_label}")
+                for warn in fin.get("warnings") or []:
+                    self._log(ticket_id, "notify", "warn", warn, pr_id=pr.id)
+                    self._say(pr.id, f"WARN {warn}")
+
+            is_open_ok = pr_status in _OPEN_PR_STATUSES
             self.store.upsert_pr(
                 ticket_id,
                 pr.id,
                 status=pr_status,
-                stage="delivered" if pr_status == "DRAFT_OPEN" else "blocked",
+                stage="delivered" if is_open_ok else "blocked",
                 base_branch=base_branch,
                 pr_number=pr_res.get("pr_number"),
                 pr_url=pr_res.get("pr_url"),
@@ -1168,7 +1213,7 @@ class ForgeEngine:
             self._log(
                 ticket_id,
                 "deliver",
-                "info" if pr_status == "DRAFT_OPEN" else "warn",
+                "info" if is_open_ok else "warn",
                 f"{pr.id} -> {pr_status} ({final_verdict}, push={push_msg}, cost=${pr_cost:.2f})",
                 pr_id=pr.id,
             )
@@ -1178,7 +1223,7 @@ class ForgeEngine:
                 pr.id,
                 f"Delivered {pr_status} ({pr_ref}, {final_verdict}, ${pr_cost:.2f}, {repairs_used} repair(s)){tail}",
             )
-            return {"ok": pr_status == "DRAFT_OPEN", "pr_id": pr.id, "status": pr_status, "verdict": final_verdict}
+            return {"ok": is_open_ok, "pr_id": pr.id, "status": pr_status, "verdict": final_verdict}
         except SandboxError as exc:
             self.store.upsert_pr(ticket_id, pr.id, status="FAILED", stage="sandbox_up", error=str(exc))
             self._log(ticket_id, "sandbox_up", "error", str(exc), pr_id=pr.id)
@@ -1205,7 +1250,7 @@ class ForgeEngine:
         # Detect merged parent PRs
         for pr in plan.prs:
             row = pr_rows.get(pr.id)
-            if not row or row["status"] != "DRAFT_OPEN":
+            if not row or row["status"] not in _OPEN_PR_STATUSES:
                 continue
             repo_cfg = self.cfg.repos[pr.repo]
             state = get_pr_state(
@@ -1266,14 +1311,51 @@ class ForgeEngine:
                 else repo_cfg.base_branch
             )
             seal_ok, seal_msg = rebase_repo_seal(repo_cfg.path, seal_base, verigate_bin)
-            self.store.upsert_pr(ticket_id, pr.id, base_branch=repo_cfg.base_branch, pr_base=repo_cfg.base_branch)
-            actions.append({
+            new_status = str(row["status"])
+            notified_flag = False
+            if (
+                row["status"] == "DRAFT_OPEN"
+                and self.cfg.delivery.stack_policy == "root_only"
+                and (repo_cfg.mark_ready if repo_cfg.mark_ready is not None else self.cfg.delivery.mark_ready)
+                and row.get("pr_number")
+            ):
+                fin = finalize_ready_and_notify(
+                    repo_cfg=repo_cfg,
+                    cfg=self.cfg,
+                    gh_bin=gh_bin,
+                    pr_number=row.get("pr_number"),
+                    pr_url=str(row.get("pr_url") or ""),
+                    pr_title=f"[{ticket_id}] {pr.title}",
+                    ticket_id=ticket_id,
+                    pr_id=pr.id,
+                    branch=str(row.get("branch_name") or ""),
+                    base_branch=repo_cfg.base_branch,
+                    is_root=True,
+                    env=build_sanitized_env(repo_cfg),
+                )
+                if fin.get("ready"):
+                    new_status = "READY_OPEN"
+                notified_flag = bool(fin.get("notified"))
+                for warn in fin.get("warnings") or []:
+                    self._log(ticket_id, "notify", "warn", warn, pr_id=pr.id)
+            self.store.upsert_pr(
+                ticket_id,
+                pr.id,
+                status=new_status,
+                base_branch=repo_cfg.base_branch,
+                pr_base=repo_cfg.base_branch,
+            )
+            action_item: Dict[str, Any] = {
                 "pr_id": pr.id,
                 "action": "REBASED",
                 "newBase": repo_cfg.base_branch,
                 "detail": rb_msg,
                 "seal": seal_msg if seal_ok else f"warn: {seal_msg}",
-            })
+            }
+            if new_status == "READY_OPEN":
+                action_item["markedReady"] = True
+                action_item["notified"] = notified_flag
+            actions.append(action_item)
             self._log(ticket_id, "sync", "info", f"{pr.id} rebased onto {repo_cfg.base_branch} ({rb_msg})", pr_id=pr.id)
 
         return {"ok": True, "ticketId": ticket_id, "actions": actions}

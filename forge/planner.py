@@ -165,7 +165,7 @@ def ready_prs(
     pr_statuses: Dict[str, str],
     stacked_mode: str = "stack",
 ) -> List[PlanPR]:
-    done_states = {"DRAFT_OPEN", "MERGED"} if stacked_mode == "stack" else {"MERGED"}
+    done_states = {"DRAFT_OPEN", "READY_OPEN", "MERGED"} if stacked_mode == "stack" else {"MERGED"}
     out: List[PlanPR] = []
     for pr in plan.prs:
         if pr_statuses.get(pr.id, "PENDING") != "PENDING":
