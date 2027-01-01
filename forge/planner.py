@@ -309,6 +309,7 @@ def build_eval_author_prompt(
             "Tag each holdout test file (or test block) with the matching scope tag so each PR runs its own slice:",
             scope_lines,
             "Use `# verigate-scope: <tag>` (Python/Elixir) or `// verigate-scope: <tag>` (TS/JS).",
+            "When mocking internal modules in JS/TS (e.g. Vitest/Jest `vi.mock`), preserve constants and non-function exports via `...(await vi.importActual(...))` (or export all referenced constants) so routes importing module constants do not fail on mock proxies.",
             f"Then run: `{verigate_bin} acceptance seal --repo . --base {base_branch} --holdout <sealed_file> --test-cmd \"... {{holdout}}\" --strict --json`",
             "Never modify production files or pre-existing tests. Reply with seal status, assertion count, and category summary ONLY (never paste holdout source code).",
         ]

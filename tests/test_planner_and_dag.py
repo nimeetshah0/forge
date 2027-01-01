@@ -98,6 +98,7 @@ class TestPlannerAndDAG(unittest.TestCase):
 
         ea = build_eval_author_prompt("/tmp/brief.md", "/tmp/sealed", "backend", plan.prs, "main", verigate_bin="/opt/bin/verigate")
         self.assertIn("/opt/bin/verigate acceptance seal", ea)
+        self.assertIn("importActual", ea)
 
         rp = build_repair_prompt(
             plan,
