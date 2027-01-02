@@ -198,6 +198,7 @@ def build_plan_prompt(
         "IMPORTANT: For every status/state/enum field touched by this feature, list **every value** (especially terminal states like `closed`, `canceled`, `archived`, `deleted`) and ask which values count in writes vs. reads/load.",
         "IMPORTANT (Helper Reuse Inventory): Before proposing any new batching/chunking, pagination, caching, retry, concurrency, auth/scope, or provider/DB query wrapper, `Glob`/`Grep` `providers/`, `utils/`, `lib/`, `shared/`, `helpers/`, and sibling modules to discover and reuse existing repo helpers (cite reused helpers in `design_markdown` and `summary`).",
         "IMPORTANT (Behavioral Contracts Only): Write `acceptance_criteria` strictly as **observable behavior & boundary contracts** (inputs, outputs, limits, deduplication, ordering, error/status semantics, security invariants) — NEVER pin internal implementation mechanics like SQL/SOQL bind placeholder formatting (`IN (?)` vs `IN (?, ?)`) or manual loop shapes unless a public wire contract genuinely requires it.",
+        "Batch parallel Read/Grep/Glob calls and wrap up repo inspection quickly so you leave plenty of turns to emit the final JSON plan.",
     ]
     if egm_template.strip() and not spec_text.strip():
         parts.extend(
@@ -274,6 +275,7 @@ def build_reconcile_plan_prompt(
             "If the human decisions expand scope (for example, adding a new UI tab or a batch presence endpoint), split or add stacked PRs keeping a valid acyclic DAG with at most 1 same-repo parent per PR.",
             "Whenever human answers introduce new capabilities (batch lookups, pagination, retries, new routes/tabs), `Glob`/`Grep` `providers/`, `utils/`, `lib/`, `shared/`, `helpers/`, and sibling modules FIRST and reuse existing shared helpers instead of proposing manual loops or duplicate wrappers.",
             "Specify exact module/function return-type contracts in `acceptance_criteria` as **observable behavior** (camelCase DTOs vs raw payloads, error codes, null/empty/dedupe/ordering behavior) — do NOT pin internal SQL/SOQL bind placeholder formatting (`IN (?)` vs `IN (?, ?)`) or manual loop mechanics unless a public wire contract genuinely requires it.",
+            "Batch parallel Read/Grep/Glob calls and wrap up repo inspection quickly so you leave plenty of turns to emit the final JSON plan.",
             "",
             "Return ONLY valid JSON matching the `TicketPlan` schema (`\"questions\": []`).",
             "",

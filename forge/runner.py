@@ -193,8 +193,9 @@ def format_stream_event(
         if c_val is None:
             c_val = ev.get("cost_usd")
         cost_txt = f", ${float(c_val):.2f}" if isinstance(c_val, (int, float)) else ""
-        if ev.get("is_error"):
-            err_msg = _compact_line(str(ev.get("result") or ev.get("error") or "error"), 140)
+        subtype = str(ev.get("subtype") or "").strip()
+        if ev.get("is_error") or subtype.lower().startswith("error"):
+            err_msg = _compact_line(str(ev.get("result") or ev.get("error") or subtype or "error"), 140)
             lines.append(f"done: {turns_txt}{cost_txt} — ERROR: {err_msg}")
         else:
             lines.append(f"done: {turns_txt}{cost_txt}")
@@ -417,7 +418,8 @@ def _parse_single_attempt(
                     cost_usd = max(cost_usd, float(ev["cost_usd"]))
             elif ev_type == "result":
                 got_result_event = True
-                is_result_error = bool(ev.get("is_error"))
+                subtype = str(ev.get("subtype") or "").strip().lower()
+                is_result_error = bool(ev.get("is_error")) or subtype.startswith("error")
                 if isinstance(ev.get("result"), str):
                     final_text = ev["result"].strip()
                 if isinstance(ev.get("num_turns"), int) and ev["num_turns"] > turns:
@@ -433,15 +435,22 @@ def _parse_single_attempt(
                     output_tokens = max(output_tokens, int(usage.get("output_tokens") or 0))
                     cache_read_tokens = max(cache_read_tokens, int(usage.get("cache_read_input_tokens") or usage.get("cache_read_tokens") or 0))
                 if is_result_error:
-                    err_txt = str(ev.get("result") or ev.get("error") or "Harness returned error")
-                    if _RATE_LIMIT_PAT.search(err_txt):
+                    err_txt = str(ev.get("result") or ev.get("error") or subtype or "Harness returned error")
+                    if subtype == "error_max_turns" or "error_max_turns" in err_txt.lower():
+                        failure_kind = "MAX_TURNS"
+                        failure_message = f"Reached max_turns limit ({turns} turn(s)) before producing final output"
+                    elif subtype == "error_max_budget_usd":
+                        failure_kind = "COST_CAP"
+                        failure_message = f"Reached harness max budget (${cost_usd:.2f})"
+                    elif _RATE_LIMIT_PAT.search(err_txt):
                         failure_kind = "RATE_LIMITED"
                         m_ra = _RETRY_AFTER_PAT.search(err_txt)
                         if m_ra:
                             retry_after_sec = float(m_ra.group(1))
+                        failure_message = err_txt[:400]
                     else:
                         failure_kind = "PROVIDER_ERROR"
-                    failure_message = err_txt[:400]
+                        failure_message = err_txt[:400]
 
         while open_fds:
             now = time.monotonic()
@@ -657,7 +666,7 @@ def run_claude_headless(
             if max_cost_usd > 0:
                 remaining_cost = max(0.0, max_cost_usd - total_cost)
 
-            if res.ok or res.failure_kind in ("COST_CAP", "BINARY_MISSING"):
+            if res.ok or res.failure_kind in ("COST_CAP", "BINARY_MISSING", "MAX_TURNS"):
                 return HarnessResult(
                     ok=res.ok,
                     text=res.text,

@@ -313,6 +313,35 @@ print(json.dumps({"type": "result", "num_turns": 1, "result": "all good", "total
             self.assertIn("-> Read app.py", seen)
             self.assertIn("done: 1 turn(s), $0.05", seen)
 
+    def test_error_max_turns_fails_fast_without_retrying_and_formats_subtype(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            counter = wd / "count.txt"
+            counter.write_text("0", encoding="utf-8")
+            bin_p = _write_fake_claude(
+                wd / "claude",
+                f"""
+import json
+from pathlib import Path
+p = Path({str(counter)!r})
+p.write_text(str(int(p.read_text()) + 1))
+print(json.dumps({{"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 21, "total_cost_usd": 0.50}}), flush=True)
+""",
+            )
+            seen: list = []
+            res = run_claude_headless(
+                "plan",
+                wd,
+                claude_bin=bin_p,
+                max_retries=2,
+                on_event=seen.append,
+            )
+            self.assertFalse(res.ok)
+            self.assertEqual(res.failure_kind, "MAX_TURNS")
+            self.assertIn("21 turn(s)", res.failure_message)
+            self.assertEqual(counter.read_text(encoding="utf-8"), "1")
+            self.assertTrue(any("ERROR: error_max_turns" in ln for ln in seen))
+
 
 if __name__ == "__main__":
     unittest.main()

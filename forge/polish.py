@@ -202,7 +202,7 @@ def run_polish_stage(
             model=model,
             allowed_tools=["Read", "Grep", "Glob"],
             mcp_config=None,
-            max_turns=min(cfg.factory.max_turns, 12),
+            max_turns=min(cfg.factory.max_turns, 20),
             max_cost_usd=min(cfg.polish.max_cost_usd, 1.0),
             stall_timeout_sec=cfg.factory.stall_timeout_sec,
             job_timeout_sec=min(cfg.factory.job_timeout_sec, 300),
