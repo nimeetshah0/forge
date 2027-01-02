@@ -278,6 +278,79 @@ base_branch = "main"
             self.assertTrue(r_full["ok"])
             self.assertEqual(r_full["egm"]["reviewCount"], 10)
 
+            # 5. Post-reconcile scope expansion triggers reuse audit (codebase_details + zoom_out)
+            events_log.write_text("", encoding="utf-8")
+            claude_rec = _write_exec(
+                root / "fake_claude_rec",
+                f"""import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+ev_p = Path({str(events_log)!r})
+def rec(kind, name):
+    with ev_p.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"kind": kind, "name": name}}) + "\\n")
+def emit(txt):
+    print(json.dumps({{"type": "result", "num_turns": 1, "result": txt, "total_cost_usd": 0.03}}), flush=True)
+if "reconciling an existing" in prompt:
+    rec("reconcile", "reconcile")
+    emit(json.dumps({{
+        "ticket_id": "TICKET-203",
+        "title": "Expanded",
+        "summary": "2 PRs",
+        "prs": [
+            {{"id": "pr-1", "repo": "app", "title": "API", "summary": "batch", "depends_on": [], "scope_tag": "pr-1", "target_files": ["service.py"], "acceptance_criteria": ["returns matching ids"]}},
+            {{"id": "pr-2", "repo": "app", "title": "UI", "summary": "tab", "depends_on": ["pr-1"], "scope_tag": "pr-2", "target_files": ["ui.py"], "acceptance_criteria": ["renders tab"]}},
+        ],
+        "questions": [],
+        "design_markdown": "# Reconciled",
+    }}))
+elif "Mode: REVIEW" in prompt:
+    for r in ("codebase_details", "zoom_out"):
+        if f"`{{r}}`" in prompt:
+            rec("review", r)
+            break
+    emit("[Major] Reuse existing chunk helper in providers/")
+elif "egm-resolve" in prompt:
+    rec("resolve", "resolve")
+    emit(json.dumps({{
+        "ticket_id": "TICKET-203",
+        "title": "Expanded",
+        "summary": "2 PRs reusing chunk helper",
+        "prs": [
+            {{"id": "pr-1", "repo": "app", "title": "API", "summary": "reuse chunk helper", "depends_on": [], "scope_tag": "pr-1", "target_files": ["service.py"], "acceptance_criteria": ["returns matching ids"]}},
+            {{"id": "pr-2", "repo": "app", "title": "UI", "summary": "tab", "depends_on": ["pr-1"], "scope_tag": "pr-2", "target_files": ["ui.py"], "acceptance_criteria": ["renders tab"]}},
+        ],
+        "questions": [],
+        "design_markdown": "# Reconciled with reuse",
+        "resolution_notes": [{{"action": "PROPOSE_FIX", "summary": "Reuse shared chunk helper"}}],
+    }}))
+else:
+    emit("OK")
+""",
+            )
+            cfg.factory.claude_bin = str(claude_rec)
+            from forge.planner import PlanPR as _PR, TicketPlan as _TP
+            p_init = _TP(
+                ticket_id="TICKET-203",
+                title="Initial",
+                summary="1 PR",
+                prs=[_PR(id="pr-1", repo="app", title="API", target_files=["service.py"])],
+            )
+            store.upsert_run("TICKET-203", status="PAUSED_APPROVAL", plan_json=json.dumps(p_init.to_dict()))
+            eng._save_plan("TICKET-203", p_init)
+            r_rec = eng.approve_ticket("TICKET-203", answers="Add UI tab too", skip_seal=True)
+            self.assertTrue(r_rec["ok"], r_rec)
+            self.assertEqual(r_rec["status"], "PAUSED_APPROVAL")
+            self.assertTrue(r_rec["scopeChanged"])
+            ev_rec = [json.loads(l) for l in events_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            rec_revs = sorted(e["name"] for e in ev_rec if e["kind"] == "review")
+            self.assertEqual(rec_revs, ["codebase_details", "zoom_out"])
+            rdir_203 = store.run_dir("TICKET-203")
+            self.assertTrue((rdir_203 / "egm-reconcile-review-summary.md").is_file())
+            self.assertTrue((rdir_203 / "egm-reconcile-resolve.md").is_file())
+            saved_203 = json.loads((rdir_203 / "plan.json").read_text(encoding="utf-8"))
+            self.assertIn("reusing chunk helper", saved_203["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

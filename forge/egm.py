@@ -270,6 +270,15 @@ def build_goldfish_review_prompt(
     ]
     if standard.strip() and canon != "comprehension":
         parts.extend(["", "## Target Standard", standard])
+    if canon in ("codebase_details", "zoom_out"):
+        parts.extend(
+            [
+                "",
+                "## Helper Reuse & Contract Hygiene Checklist",
+                "- `Glob`/`Grep` `providers/`, `utils/`, `lib/`, `shared/`, `helpers/`, and sibling modules for existing batching/chunking, pagination, caching, retry, concurrency, auth/scope, or provider/DB helpers that replace newly proposed loops or wrappers.",
+                "- Flag over-constrained `acceptance_criteria` that pin internal bind/placeholder syntax (e.g. `IN (?)` vs `IN (?, ?)`) or manual loop shapes instead of observable behavior.",
+            ]
+        )
     parts.extend(["", "## Configured Repos", repo_list])
     if prior_stage_notes.strip():
         parts.extend(["", "## Prior Review Stage Findings (for context)", prior_stage_notes.strip()[:8000]])
@@ -461,6 +470,7 @@ def _run_single_goldfish(
     prior_stage_notes: str,
     max_cost_usd: float,
     on_event: Optional[Callable[[str], None]] = None,
+    artifact_prefix: str = "egm",
 ) -> Tuple[str, str, float, Optional[str]]:
     prompt = build_goldfish_review_prompt(
         shortname,
@@ -472,8 +482,8 @@ def _run_single_goldfish(
         plugin_dir=discover_egm_plugin_dir(cfg.egm.plugin_dir),
         prior_stage_notes=prior_stage_notes,
     )
-    transcript = run_dir / f"egm-review-{label}.jsonl"
-    report_path = run_dir / f"egm-review-{label}.md"
+    transcript = run_dir / f"{artifact_prefix}-review-{label}.jsonl"
+    report_path = run_dir / f"{artifact_prefix}-review-{label}.md"
     hr = run_claude_headless(
         prompt,
         first_repo.path,
@@ -513,6 +523,8 @@ def run_egm_review_and_resolve(
     mode_override: Optional[str] = None,
     progress_fn: Optional[Callable[[str], None]] = None,
     on_event_factory: Optional[Callable[[str], Optional[Callable[[str], None]]]] = None,
+    reviewers_override: Optional[Sequence[str]] = None,
+    artifact_prefix: str = "egm",
 ) -> Dict[str, Any]:
     """Run headless EGM Goldfish review (`lean` or `full`) followed by Elephant `egm-resolve`."""
     mode = (mode_override or cfg.egm.mode or "off").strip().lower()
@@ -539,12 +551,19 @@ def run_egm_review_and_resolve(
         if progress_fn is not None:
             progress_fn(msg)
 
+    summary_path = run_dir / f"{artifact_prefix}-review-summary.md"
+    resolve_log = run_dir / f"{artifact_prefix}-resolve.jsonl"
+    resolve_path = run_dir / f"{artifact_prefix}-resolve.md"
+
     if mode == "lean":
-        selected = list(
-            cfg.egm.spec_reviewers if used_spec_file else cfg.egm.reviewers
-        ) or list(DEFAULT_EGM_SPEC_REVIEWERS if used_spec_file else DEFAULT_EGM_LEAN_REVIEWERS)
+        if reviewers_override is not None:
+            selected = [normalize_egm_reviewer(r) for r in reviewers_override if str(r).strip()]
+        else:
+            selected = list(
+                cfg.egm.spec_reviewers if used_spec_file else cfg.egm.reviewers
+            ) or list(DEFAULT_EGM_SPEC_REVIEWERS if used_spec_file else DEFAULT_EGM_LEAN_REVIEWERS)
         _emit(
-            f"Running EGM lean review ({', '.join(selected)})... (details: {run_dir / 'egm-review-summary.md'})"
+            f"Running EGM lean review ({', '.join(selected)})... (details: {summary_path})"
         )
         with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:
             futs = [
@@ -565,6 +584,7 @@ def run_egm_review_and_resolve(
                     prior_stage_notes="",
                     max_cost_usd=per_reviewer_cap,
                     on_event=on_event_factory(name) if on_event_factory else None,
+                    artifact_prefix=artifact_prefix,
                 )
                 for name in selected
             ]
@@ -577,7 +597,7 @@ def run_egm_review_and_resolve(
                     review_reports.append((lbl, body))
     else:
         _emit(
-            f"Running EGM full 5-stage review... (details: {run_dir / 'egm-review-summary.md'})"
+            f"Running EGM full 5-stage review... (details: {summary_path})"
         )
         prior_notes_parts: List[str] = []
         for stage_name, reviewers in EGM_FULL_STAGES:
@@ -601,6 +621,7 @@ def run_egm_review_and_resolve(
                         prior_stage_notes=stage_prior,
                         max_cost_usd=per_reviewer_cap,
                         on_event=on_event_factory(f"{stage_name}-{name}") if on_event_factory else None,
+                        artifact_prefix=artifact_prefix,
                     )
                     for name in reviewers
                 ]
@@ -615,7 +636,6 @@ def run_egm_review_and_resolve(
                             prior_notes_parts.append(f"### {lbl}\n{body[:2500]}")
 
     review_reports.sort(key=lambda item: item[0])
-    summary_path = run_dir / "egm-review-summary.md"
     summary_lines = [
         f"# EGM Review Summary (`{mode}`)",
         "",
@@ -629,8 +649,6 @@ def run_egm_review_and_resolve(
     summary_path.write_text("\n".join(summary_lines).strip() + "\n", encoding="utf-8")
 
     # Headless Elephant `egm-resolve`
-    resolve_log = run_dir / "egm-resolve.jsonl"
-    resolve_path = run_dir / "egm-resolve.md"
     final_plan = plan
     resolution_notes: List[Dict[str, Any]] = []
     used_updated = False

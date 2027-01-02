@@ -11,6 +11,8 @@ from forge.planner import (
     TicketPlan,
     build_catch_candidates_prompt,
     build_eval_author_prompt,
+    build_implement_prompt,
+    build_plan_prompt,
     build_reconcile_plan_prompt,
     build_repair_prompt,
     build_skeptic_prompt,
@@ -93,6 +95,17 @@ class TestPlannerAndDAG(unittest.TestCase):
         self.assertIn("T-99", rec)
         self.assertIn("Add batch endpoint and split into 2 PRs", rec)
         self.assertIn("camelCase DTOs", rec)
+        self.assertIn("providers/", rec)
+        self.assertIn("IN (?)", rec)
+
+        pl = build_plan_prompt({"id": "T-99", "title": "Batch", "body": "batch"}, self.repos)
+        self.assertIn("Helper Reuse Inventory", pl)
+        self.assertIn("Behavioral Contracts Only", pl)
+        self.assertIn("providers/", pl)
+
+        impl = build_implement_prompt(plan, plan.prs[0], "", "main")
+        self.assertIn("providers/", impl)
+        self.assertIn("shared helper", impl)
 
         sk = build_skeptic_prompt("/tmp/brief.md")
         self.assertIn("Use the Read tool (never Bash/cat)", sk)
@@ -101,6 +114,7 @@ class TestPlannerAndDAG(unittest.TestCase):
         self.assertIn("/opt/bin/verigate acceptance seal", ea)
         self.assertIn("importActual", ea)
         self.assertIn("overwrites `eval_seal.json`", ea)
+        self.assertIn("observable behavior", ea)
 
         cp = build_catch_candidates_prompt(plan.prs[0], "main", "/tmp/cands.json")
         self.assertIn("path aliases", cp)

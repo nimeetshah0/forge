@@ -71,6 +71,9 @@ class TestPolishStage(unittest.TestCase):
         self.assertIn("Validate input at boundary", oe)
         self.assertIn("Validation at trust boundaries", oe)
         self.assertIn("Error handling that prevents data loss", oe)
+        self.assertIn("inline loops", oe)
+        self.assertIn("providers/", oe)
+        self.assertIn("DO flag reinvented loops or wrappers", oe)
 
     def _run_polish_e2e(self, *, overeng_text: str) -> tuple:
         tmp_obj = tempfile.TemporaryDirectory()

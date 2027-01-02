@@ -196,6 +196,8 @@ def build_plan_prompt(
         "Split the ticket into minimal, reviewable PRs in a valid DAG (`depends_on`).",
         "PRs in the same repo with a `depends_on` link will be **stacked immediately** as separate draft PRs.",
         "IMPORTANT: For every status/state/enum field touched by this feature, list **every value** (especially terminal states like `closed`, `canceled`, `archived`, `deleted`) and ask which values count in writes vs. reads/load.",
+        "IMPORTANT (Helper Reuse Inventory): Before proposing any new batching/chunking, pagination, caching, retry, concurrency, auth/scope, or provider/DB query wrapper, `Glob`/`Grep` `providers/`, `utils/`, `lib/`, `shared/`, `helpers/`, and sibling modules to discover and reuse existing repo helpers (cite reused helpers in `design_markdown` and `summary`).",
+        "IMPORTANT (Behavioral Contracts Only): Write `acceptance_criteria` strictly as **observable behavior & boundary contracts** (inputs, outputs, limits, deduplication, ordering, error/status semantics, security invariants) — NEVER pin internal implementation mechanics like SQL/SOQL bind placeholder formatting (`IN (?)` vs `IN (?, ?)`) or manual loop shapes unless a public wire contract genuinely requires it.",
     ]
     if egm_template.strip() and not spec_text.strip():
         parts.extend(
@@ -270,7 +272,8 @@ def build_reconcile_plan_prompt(
             "Remove or overwrite any draft assumption contradicted by the human decisions.",
             "Preserve existing EGM section headings in `design_markdown`, remove answered items from `Open Questions`, and update `Detailed Implementation Plan` to match the confirmed decisions.",
             "If the human decisions expand scope (for example, adding a new UI tab or a batch presence endpoint), split or add stacked PRs keeping a valid acyclic DAG with at most 1 same-repo parent per PR.",
-            "Specify exact module/function return-type contracts in `acceptance_criteria` so clean-room holdout tests and implementers agree on shapes (camelCase DTOs vs raw payloads, error codes, null/empty behavior).",
+            "Whenever human answers introduce new capabilities (batch lookups, pagination, retries, new routes/tabs), `Glob`/`Grep` `providers/`, `utils/`, `lib/`, `shared/`, `helpers/`, and sibling modules FIRST and reuse existing shared helpers instead of proposing manual loops or duplicate wrappers.",
+            "Specify exact module/function return-type contracts in `acceptance_criteria` as **observable behavior** (camelCase DTOs vs raw payloads, error codes, null/empty/dedupe/ordering behavior) — do NOT pin internal SQL/SOQL bind placeholder formatting (`IN (?)` vs `IN (?, ?)`) or manual loop mechanics unless a public wire contract genuinely requires it.",
             "",
             "Return ONLY valid JSON matching the `TicketPlan` schema (`\"questions\": []`).",
             "",
@@ -310,6 +313,7 @@ def build_eval_author_prompt(
             scope_lines,
             "Use `# verigate-scope: <tag>` (Python/Elixir) or `// verigate-scope: <tag>` (TS/JS). Every scope tag listed above must appear in at least one sealed file.",
             "When mocking internal modules in JS/TS (e.g. Vitest/Jest `vi.mock`), preserve constants and non-function exports via `...(await vi.importActual(...))` (or export all referenced constants) so routes importing module constants do not fail on mock proxies.",
+            "Test observable behavior and query semantics rather than brittle internal SQL/SOQL placeholder formatting (accept semantically equivalent single-array vs per-element parameter binds unless the contract explicitly mandates the wire representation).",
             f"IMPORTANT: `verigate acceptance seal` overwrites `eval_seal.json` on every invocation — do NOT run it once per PR. Pass ALL newly written holdout files together in ONE single command: `{verigate_bin} acceptance seal --repo . --base {base_branch} --holdout <sealed_file_1> <sealed_file_2> ... --test-cmd \"... {{holdout}}\" --strict --json`",
             "Never modify production files or pre-existing tests. Reply with seal status, assertion count, and category summary ONLY (never paste holdout source code).",
         ]
@@ -330,6 +334,7 @@ def build_implement_prompt(
         f"Keep changes strictly scoped to this PR (branched off `{base_branch}`).",
         "Do NOT run `git commit`, `git push`, or `gh pr create` — `forge` handles git & PR delivery deterministically.",
         "Do NOT weaken existing tests, add lint/typecheck suppressions, or swallow errors.",
+        "Before writing any new batching/chunking, retry, concurrency, pagination, or provider/DB wrapper loop, search `providers/`, `utils/`, `lib/`, `shared/`, `helpers/`, and sibling modules for an existing shared helper and reuse it whenever behaviorally equivalent.",
         "",
         f"## Active PR Slice\n{pr.summary or pr.title}",
         "",

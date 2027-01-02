@@ -1061,6 +1061,7 @@ class ForgeEngine:
 
         # Reconcile plan.json & design.md against human answers before sealing/coding
         old_pr_ids = [p.id for p in plan.prs]
+        old_targets = {f for p in plan.prs for f in p.target_files}
         if eff_answers and not no_reconcile and claude_bin:
             self.store.upsert_run(ticket_id, status="RECONCILING", answers_text=eff_answers, error="")
             self._log(ticket_id, "reconcile", "info", "Reconciling plan with human answers")
@@ -1110,6 +1111,43 @@ class ForgeEngine:
                             f"Plan reconciled: {len(plan.prs)} PR(s) [{pr_list}] (${rec_hr.cost_usd:.2f}, details: {rdir / 'plan.json'})",
                         )
             if reconciled:
+                new_targets = {f for p in plan.prs for f in p.target_files}
+                added_scope = ([p.id for p in plan.prs] != old_pr_ids) or bool(new_targets - old_targets)
+                if added_scope and self.cfg.egm.mode != "off" and claude_bin:
+                    first_repo = next(iter(self.cfg.repos.values()))
+                    egm_rec = run_egm_review_and_resolve(
+                        ticket_id=ticket_id,
+                        plan=plan,
+                        cfg=self.cfg,
+                        claude_bin=claude_bin,
+                        run_dir=rdir,
+                        used_spec_file=True,
+                        env=build_sanitized_env(first_repo),
+                        mode_override="lean",
+                        reviewers_override=("codebase_details", "zoom_out"),
+                        artifact_prefix="egm-reconcile",
+                        progress_fn=lambda m: self._say(ticket_id, m),
+                        on_event_factory=lambda lbl: self._stream_cb(
+                            ticket_id, f"egm-reconcile:{lbl}", ticket_id=ticket_id
+                        ),
+                    )
+                    er_cost = float(egm_rec.get("cost_usd") or 0.0)
+                    self.store.add_cost(ticket_id, None, er_cost)
+                    plan = egm_rec["plan"]
+                    self._save_plan(ticket_id, plan, update_pending=True)
+                    self._log(
+                        ticket_id,
+                        "egm_reconcile",
+                        "info",
+                        f"Post-reconcile reuse audit: {egm_rec.get('review_count', 0)} review(s), "
+                        f"{egm_rec.get('fixes_applied', 0)} fix(es), {egm_rec.get('escalated_count', 0)} escalated",
+                        cost_usd=er_cost,
+                    )
+                    self._say(
+                        ticket_id,
+                        f"Post-reconcile reuse audit complete: {egm_rec.get('fixes_applied', 0)} fix(es) "
+                        f"(${er_cost:.2f}, details: {egm_rec.get('resolve_path')})",
+                    )
                 scope_changed = ([p.id for p in plan.prs] != old_pr_ids) or bool(plan.questions)
                 if scope_changed and not yes:
                     self.store.upsert_run(ticket_id, status="PAUSED_APPROVAL", answers_text=eff_answers, error="")

@@ -362,6 +362,8 @@ _SECTION_INSTRUCTIONS: Dict[str, str] = {
     ),
     "technical_plan": (
         "Draft the **Technical Plan** section covering architecture, components, API/schema contracts, data flow, and edge-case handling (including terminal statuses like closed/canceled/archived/deleted). "
+        "Before proposing new loops or wrappers (batching/chunking, pagination, caching, retries, concurrency, auth/scope, provider/DB queries), `Glob`/`Grep` `providers/`, `utils/`, `lib/`, `shared/`, `helpers/`, and sibling modules to reuse existing shared helpers. "
+        "Keep contracts strictly behavioral — avoid pinning internal SQL/SOQL bind placeholder formatting (`IN (?)` vs `IN (?, ?)`) unless a wire contract requires it. "
         "Include text-based ASCII/Mermaid diagrams where useful. "
         "Do NOT pick between competing architectural approaches yourself — surface them as structured `decisions` items with 2-3 unranked options."
     ),
@@ -370,7 +372,7 @@ _SECTION_INSTRUCTIONS: Dict[str, str] = {
         "Honor choices already recorded in Draft History (`Rejected by author: ...`)."
     ),
     "implementation": (
-        "Draft the **Detailed Implementation Plan** listing EVERY file to Create/Modify/Delete with rationale, exact interfaces/contracts, and test coverage notes. "
+        "Draft the **Detailed Implementation Plan** listing EVERY file to Create/Modify/Delete with rationale, exact behavioral interfaces/contracts, reused shared repo helpers (checked in `providers/`, `utils/`, `lib/`, `shared/`, `helpers/`), and test coverage notes. "
         "NO implementation code blocks — pseudocode, schemas, and signatures only."
     ),
 }
